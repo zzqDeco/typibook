@@ -1,0 +1,142 @@
+#!/usr/bin/env bun
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { discoverExampleWorkspaces, TypibookEngine } from "./engine";
+import { TypibookHttpServer } from "./server";
+
+function parseFlag(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx === -1 || idx + 1 >= args.length) return undefined;
+  return args[idx + 1];
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const cmd = args[0] ?? "serve";
+  const repoRoot = path.resolve(import.meta.dir, "../../..");
+  const explicitWorkspace = parseFlag(args, "--workspace");
+  const useMock = args.includes("--mock");
+
+  const engine = new TypibookEngine({
+    defaultRuntime: useMock ? "mock" : "fx",
+  });
+
+  const dirs = explicitWorkspace
+    ? [path.resolve(explicitWorkspace)]
+    : discoverExampleWorkspaces(repoRoot);
+
+  for (const dir of dirs) {
+    await engine.openLocalWorkspace(dir, { useMockRuntime: useMock });
+  }
+
+  if (cmd === "status") {
+    const [health, workspaces] = await Promise.all([
+      engine.getHarnessStatus(),
+      engine.listWorkspaces(),
+    ]);
+    console.log(JSON.stringify({ harness: health, workspaces }, null, 2));
+    await engine.dispose();
+    return;
+  }
+
+  if (cmd === "rebuild") {
+    const workspaces = await engine.listWorkspaces();
+    for (const ws of workspaces) {
+      const res = await engine.rebuildWorkspaceIndex(ws.id);
+      console.log(`[rebuild] ${ws.id}:`, res);
+    }
+    await engine.dispose();
+    return;
+  }
+
+  if (cmd === "lint") {
+    const wsId = parseFlag(args, "--id") ?? (await engine.listWorkspaces())[0]?.id;
+    const docId = parseFlag(args, "--doc");
+    if (!wsId) {
+      console.error("No workspaces loaded.");
+      process.exit(1);
+    }
+    const detail = await engine.getWorkspaceDetail(wsId);
+    const targetDocId = docId ?? detail.documents[detail.documents.length - 1]?.docId;
+    if (!targetDocId) {
+      console.error("No documents found.");
+      process.exit(1);
+    }
+    const res = await engine.runCheckpoint(wsId, {
+      docId: targetDocId,
+      runtimeOverride: useMock ? "mock" : "fx",
+    });
+    console.log(JSON.stringify(res, null, 2));
+    await engine.dispose();
+    return;
+  }
+
+  if (cmd === "draft") {
+    const wsId = parseFlag(args, "--id") ?? (await engine.listWorkspaces())[0]?.id;
+    const docId = parseFlag(args, "--doc");
+    const instruction = parseFlag(args, "--instruction") ?? "续写一段承接当前氛围的克制文字";
+    if (!wsId) {
+      console.error("No workspaces loaded.");
+      process.exit(1);
+    }
+    const detail = await engine.getWorkspaceDetail(wsId);
+    const targetDocId = docId ?? detail.documents[detail.documents.length - 1]?.docId;
+    if (!targetDocId) {
+      console.error("No documents found.");
+      process.exit(1);
+    }
+    const res = await engine.runWriterTask(
+      wsId,
+      {
+        docId: targetDocId,
+        instruction,
+        mode: "insert_after",
+        runtimeOverride: useMock ? "mock" : "fx",
+      },
+      (ev) => {
+        if (ev.type === "status" || ev.type === "mcp_call" || ev.type === "security_block") {
+          console.error(`[${ev.type}]`, JSON.stringify(ev));
+        }
+      },
+    );
+    console.log(JSON.stringify({ proposal: res.proposal, traceId: res.traceId }, null, 2));
+    await engine.dispose();
+    return;
+  }
+
+  // Default: serve
+  const port = Number.parseInt(parseFlag(args, "--port") ?? "4320", 10);
+  const hostname = parseFlag(args, "--host") ?? "127.0.0.1";
+  const staticDirCandidate = path.join(repoRoot, "packages", "web-studio", "dist");
+  const staticDir = fs.existsSync(staticDirCandidate) ? staticDirCandidate : undefined;
+
+  const server = new TypibookHttpServer({
+    engine,
+    hostname,
+    port,
+    staticDir,
+  });
+  const started = server.start();
+  const workspaces = await engine.listWorkspaces();
+
+  console.log(`Typibook Engine Server listening at ${started.url}`);
+  console.log(`Loaded workspaces (${workspaces.length}): ${workspaces.map((w) => `${w.id} [${w.genre}]`).join(", ")}`);
+  if (staticDir) {
+    console.log(`Serving decoupled Web Studio from ${staticDir}`);
+  }
+
+  const shutdown = async () => {
+    server.stop();
+    await engine.dispose();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

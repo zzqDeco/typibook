@@ -1,0 +1,36 @@
+id: winter-notes-collection
+name: 冬日书简（随笔与日记双模示例）
+genre: diary
+privacy: pseudonymize
+transparencyMode: strict_masking
+agents:
+  writer:
+    agentId: fx-writer
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
+  extractor:
+    agentId: fx-extractor
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
+  blind_reader:
+    agentId: fx-blind-reader
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
