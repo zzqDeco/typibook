@@ -1,0 +1,166 @@
+:root,
+[data-tb-theme="rice-paper"] {
+  color-scheme: light;
+
+  /* Surface hierarchy */
+  --tb-bg-canvas: #F6F2EA;
+  --tb-bg-paper: #FFFDF9;
+  --tb-bg-elevated: #FFFFFF;
+  --tb-bg-subtle: #EFE9DD;
+
+  /* Borders */
+  --tb-border: #E4DCCF;
+  --tb-border-strong: #CFC3B0;
+
+  /* Ink hierarchy */
+  --tb-ink-primary: #1F1D1A;
+  --tb-ink-secondary: #45403A;
+  --tb-ink-muted: #6E685F;
+
+  /* Editorial semantic palette */
+  --tb-accent: #9E3B2B;
+  --tb-accent-hover: #863022;
+  --tb-accent-soft: #F7E7E4;
+
+  --tb-success: #2A6049;
+  --tb-success-soft: #E4F2EA;
+
+  --tb-warning: #A66A1F;
+  --tb-warning-soft: #F8EEDB;
+
+  --tb-danger: #B43428;
+  --tb-danger-soft: #FAE8E5;
+
+  --tb-gold: #B8862D;
+  --tb-gold-soft: #F7EEDB;
+
+  /* Clause diff highlights */
+  --tb-diff-ins-bg: #E4F2EA;
+  --tb-diff-ins-fg: #1E4B38;
+  --tb-diff-del-bg: #FAE8E5;
+  --tb-diff-del-fg: #8D2B20;
+
+  /* Typography */
+  --tb-font-serif: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "STSong", "FangSong", Georgia, "Times New Roman", serif;
+  --tb-font-sans: "PingFang SC", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans GB", sans-serif;
+  --tb-font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --tb-measure: 68ch;
+
+  /* Radii */
+  --tb-radius-xs: 3px;
+  --tb-radius-sm: 6px;
+  --tb-radius-md: 10px;
+  --tb-radius-lg: 14px;
+  --tb-radius-xl: 18px;
+  --tb-radius-pill: 9999px;
+
+  /* Shadows */
+  --tb-shadow-sm: 0 1px 2px rgba(31, 29, 26, 0.05);
+  --tb-shadow-md: 0 4px 14px rgba(31, 29, 26, 0.07);
+  --tb-shadow-paper: 0 1px 3px rgba(31, 29, 26, 0.04), 0 12px 32px rgba(58, 47, 32, 0.06);
+  --tb-shadow-modal: 0 20px 48px rgba(31, 29, 26, 0.18);
+
+  /* Spacing scale */
+  --tb-space-0: 0px;
+  --tb-space-1: 4px;
+  --tb-space-2: 8px;
+  --tb-space-3: 12px;
+  --tb-space-4: 16px;
+  --tb-space-5: 20px;
+  --tb-space-6: 24px;
+  --tb-space-8: 32px;
+  --tb-space-10: 40px;
+  --tb-space-12: 48px;
+  --tb-space-16: 64px;
+
+  /* Motion */
+  --tb-motion-fast: 120ms;
+  --tb-motion-base: 180ms;
+  --tb-motion-slow: 280ms;
+  --tb-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --tb-ease-emphasized: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-tb-theme="bamboo-ink"] {
+  color-scheme: light;
+
+  --tb-bg-canvas: #EDE4D0;
+  --tb-bg-paper: #F6EFE0;
+  --tb-bg-elevated: #FBF6EA;
+  --tb-bg-subtle: #E3D8C0;
+
+  --tb-border: #D7C9AE;
+  --tb-border-strong: #BFA986;
+
+  --tb-ink-primary: #26211A;
+  --tb-ink-secondary: #4D4438;
+  --tb-ink-muted: #6F6454;
+
+  --tb-accent: #8F3524;
+  --tb-accent-hover: #762A1B;
+  --tb-accent-soft: #EEDDD5;
+
+  --tb-success: #275741;
+  --tb-success-soft: #DCECE2;
+
+  --tb-warning: #996018;
+  --tb-warning-soft: #F0E2C4;
+
+  --tb-danger: #A62F22;
+  --tb-danger-soft: #F2DDD9;
+
+  --tb-gold: #A5761E;
+  --tb-gold-soft: #EFE2C4;
+
+  --tb-diff-ins-bg: #DCECE2;
+  --tb-diff-ins-fg: #1C4432;
+  --tb-diff-del-bg: #F2DDD9;
+  --tb-diff-del-fg: #80251B;
+
+  --tb-shadow-sm: 0 1px 2px rgba(38, 33, 26, 0.06);
+  --tb-shadow-md: 0 4px 14px rgba(38, 33, 26, 0.09);
+  --tb-shadow-paper: 0 1px 3px rgba(38, 33, 26, 0.05), 0 12px 30px rgba(61, 47, 25, 0.08);
+  --tb-shadow-modal: 0 20px 48px rgba(38, 33, 26, 0.22);
+}
+
+[data-tb-theme="midnight-vellum"] {
+  color-scheme: dark;
+
+  --tb-bg-canvas: #121316;
+  --tb-bg-paper: #191B1F;
+  --tb-bg-elevated: #22252B;
+  --tb-bg-subtle: #1E2127;
+
+  --tb-border: #2F333C;
+  --tb-border-strong: #434956;
+
+  --tb-ink-primary: #E8E3D9;
+  --tb-ink-secondary: #C5BEB2;
+  --tb-ink-muted: #989286;
+
+  --tb-accent: #D96B52;
+  --tb-accent-hover: #E57D65;
+  --tb-accent-soft: rgba(217, 107, 82, 0.16);
+
+  --tb-success: #4EA37E;
+  --tb-success-soft: rgba(78, 163, 126, 0.16);
+
+  --tb-warning: #D99B43;
+  --tb-warning-soft: rgba(217, 155, 67, 0.16);
+
+  --tb-danger: #E0685A;
+  --tb-danger-soft: rgba(224, 104, 90, 0.18);
+
+  --tb-gold: #D9A74A;
+  --tb-gold-soft: rgba(217, 167, 74, 0.16);
+
+  --tb-diff-ins-bg: rgba(78, 163, 126, 0.18);
+  --tb-diff-ins-fg: #8CD6B4;
+  --tb-diff-del-bg: rgba(217, 107, 82, 0.20);
+  --tb-diff-del-fg: #F0A292;
+
+  --tb-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --tb-shadow-md: 0 6px 18px rgba(0, 0, 0, 0.42);
+  --tb-shadow-paper: 0 1px 4px rgba(0, 0, 0, 0.4), 0 14px 36px rgba(0, 0, 0, 0.48);
+  --tb-shadow-modal: 0 24px 56px rgba(0, 0, 0, 0.65);
+}
