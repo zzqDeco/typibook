@@ -1,14 +1,24 @@
 {
   "name": "typibook-monorepo",
   "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "Apache-2.0",
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
+    "check": "bun run scripts/run-check.ts",
+    "check:versions": "bun run scripts/check-versions.ts",
     "typecheck": "tsc -p packages/contracts/tsconfig.json --noEmit && tsc -p packages/core-text/tsconfig.json --noEmit && tsc -p packages/verify-gate/tsconfig.json --noEmit && tsc -p packages/core-index/tsconfig.json --noEmit && tsc -p packages/context-compiler/tsconfig.json --noEmit && tsc -p packages/acp-harness/tsconfig.json --noEmit && tsc -p packages/engine/tsconfig.json --noEmit && tsc -p packages/design-tokens/tsconfig.json --noEmit && tsc -p packages/ui-kit/tsconfig.json --noEmit && tsc -p packages/client-sdk/tsconfig.json --noEmit && tsc -p packages/web-studio/tsconfig.json --noEmit",
     "test": "bun test packages/ tests/architecture-boundaries.test.ts",
+    "test:arch": "bun test tests/architecture-boundaries.test.ts",
     "test:live": "bun test tests/e2e-fx-live.test.ts",
     "build": "bun run --cwd packages/web-studio build",
+    "smoke:cli": "bun run packages/engine/src/cli.ts status --mock",
+    "pr:merge": "bun run scripts/pr-merge.ts",
+    "release:bump": "bun run scripts/release.ts bump",
+    "release:cut": "bun run scripts/release.ts cut",
     "dev:server": "bun run packages/engine/src/cli.ts serve --port 4320",
     "dev:web": "bun run --cwd packages/web-studio dev",
     "typibook": "bun run packages/engine/src/cli.ts"
