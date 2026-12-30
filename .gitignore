@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+.typibook/cache/
+.typibook/local/
+**/.typibook/cache/
+**/.typibook/local/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

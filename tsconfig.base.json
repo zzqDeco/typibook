@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": false,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": false,
+    "baseUrl": ".",
+    "paths": {
+      "@typibook/contracts": ["packages/contracts/src/index.ts"],
+      "@typibook/core-text": ["packages/core-text/src/index.ts"],
+      "@typibook/verify-gate": ["packages/verify-gate/src/index.ts"],
+      "@typibook/core-index": ["packages/core-index/src/index.ts"],
+      "@typibook/context-compiler": ["packages/context-compiler/src/index.ts"],
+      "@typibook/acp-harness": ["packages/acp-harness/src/index.ts"],
+      "@typibook/engine": ["packages/engine/src/index.ts"],
+      "@typibook/design-tokens": ["packages/design-tokens/src/index.ts"],
+      "@typibook/design-tokens/css": ["packages/design-tokens/src/tokens.css"],
+      "@typibook/ui-kit": ["packages/ui-kit/src/index.ts"],
+      "@typibook/ui-kit/styles": ["packages/ui-kit/src/styles.css"],
+      "@typibook/client-sdk": ["packages/client-sdk/src/index.ts"]
+    }
+  }
+}

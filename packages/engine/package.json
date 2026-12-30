@@ -1,0 +1,19 @@
+{
+  "name": "@typibook/engine",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@typibook/contracts": "workspace:*",
+    "@typibook/core-text": "workspace:*",
+    "@typibook/verify-gate": "workspace:*",
+    "@typibook/core-index": "workspace:*",
+    "@typibook/context-compiler": "workspace:*",
+    "@typibook/acp-harness": "workspace:*",
+    "yaml": "^2.7.0"
+  }
+}

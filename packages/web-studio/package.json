@@ -1,0 +1,20 @@
+{
+  "name": "@typibook/web-studio",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@typibook/client-sdk": "workspace:*",
+    "@typibook/contracts": "workspace:*",
+    "@typibook/design-tokens": "workspace:*",
+    "@typibook/ui-kit": "workspace:*",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}
