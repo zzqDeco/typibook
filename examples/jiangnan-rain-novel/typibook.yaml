@@ -1,0 +1,36 @@
+id: jiangnan-rain-novel
+name: 江南夜雨录（长篇示例）
+genre: long-fiction
+privacy: public
+transparencyMode: authorial_irony
+agents:
+  writer:
+    agentId: fx-writer
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
+  extractor:
+    agentId: fx-extractor
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
+  blind_reader:
+    agentId: fx-blind-reader
+    command: fx
+    args:
+      - acp
+      - --permission-mode
+      - ask
+    model: gemini-3.5-flash-lite
+    effort: low
+    trust: cloud
