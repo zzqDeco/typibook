@@ -32,6 +32,8 @@
       "version": "0.1.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
+      },
+      "devDependencies": {
         "@typibook/core-text": "workspace:*",
       },
     },
@@ -47,6 +49,8 @@
       "version": "0.1.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
+      },
+      "devDependencies": {
         "@typibook/core-text": "workspace:*",
       },
     },
