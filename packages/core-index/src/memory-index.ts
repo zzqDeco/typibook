@@ -1,5 +1,6 @@
 import type {
   BiTemporalAssertion,
+  ChapterDigest,
   DerivedIndexPort,
   FoldedSymbolState,
   MacroMap,
@@ -49,6 +50,7 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
   private readonly spansByDoc = new Map<string, IndexedSpanRecord[]>();
   private readonly symbols = new Map<string, SymbolNode>();
   private readonly assertions = new Map<string, BiTemporalAssertion>();
+  private readonly chapterDigests = new Map<string, ChapterDigest>();
 
   constructor(options: InMemoryIndexOptions = {}) {
     this.workspaceId = options.workspaceId ?? "default";
@@ -79,6 +81,32 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
     }
 
     this.spansByDoc.set(doc.meta.docId, records);
+  }
+
+  async deleteDocument(docId: string): Promise<void> {
+    this.documents.delete(docId);
+    this.spansByDoc.delete(docId);
+    this.chapterDigests.delete(docId);
+  }
+
+  async upsertChapterDigest(digest: ChapterDigest): Promise<void> {
+    this.chapterDigests.set(digest.docId, {
+      ...digest,
+      keyBeats: [...digest.keyBeats],
+    });
+  }
+
+  async getChapterDigest(docId: string): Promise<ChapterDigest | null> {
+    return this.chapterDigests.get(docId) ?? null;
+  }
+
+  async listChapterDigests(maxTick?: number): Promise<ChapterDigest[]> {
+    const out: ChapterDigest[] = [];
+    for (const d of this.chapterDigests.values()) {
+      if (maxTick !== undefined && d.tick > maxTick) continue;
+      out.push(d);
+    }
+    return out.sort((a, b) => a.tick - b.tick || a.docId.localeCompare(b.docId));
   }
 
   async getDocument(docId: string): Promise<ParsedDocument | null> {
@@ -287,6 +315,7 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
       docs: await this.listDocuments(),
       symbols: await this.listSymbols(),
       assertions: Array.from(this.assertions.values()),
+      digests: await this.listChapterDigests(asOfTick),
     });
   }
 
@@ -295,6 +324,7 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
     this.spansByDoc.clear();
     this.symbols.clear();
     this.assertions.clear();
+    this.chapterDigests.clear();
   }
 
   async close(): Promise<void> {

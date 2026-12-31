@@ -223,6 +223,19 @@ const CHECKPOINT_LINTER_TOOLS: McpToolDefinition[] = [
             required: ["spanId", "severity", "rubric", "quote", "message"],
           },
         },
+        digest: {
+          type: "object",
+          description:
+            "Optional concise rolling chapter digest (1-3 sentences) and 2-4 key narrative beats for middle-ground context compilation.",
+          properties: {
+            summary: { type: "string" },
+            keyBeats: {
+              type: "array",
+              items: { type: "string" },
+            },
+          },
+          required: ["summary"],
+        },
       },
       required: ["assertions", "diagnostics"],
     },
@@ -825,6 +838,22 @@ export class SessionMcpServer {
             isError: true,
           };
         }
+        let parsedDigest: { summary: string; keyBeats?: string[] } | undefined;
+        if (args.digest && typeof args.digest === "object") {
+          const rawDigest = args.digest as Record<string, unknown>;
+          if (typeof rawDigest.summary === "string" && rawDigest.summary.trim().length > 0) {
+            parsedDigest = {
+              summary: rawDigest.summary.trim(),
+              ...(Array.isArray(rawDigest.keyBeats)
+                ? {
+                    keyBeats: rawDigest.keyBeats
+                      .filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+                      .map((b) => b.trim()),
+                  }
+                : {}),
+            };
+          }
+        }
         const result = await handlers.submitCheckpointFindings({
           assertions: args.assertions as Parameters<
             NonNullable<MediatedToolHandlers["submitCheckpointFindings"]>
@@ -832,6 +861,7 @@ export class SessionMcpServer {
           diagnostics: args.diagnostics as Parameters<
             NonNullable<MediatedToolHandlers["submitCheckpointFindings"]>
           >[0]["diagnostics"],
+          ...(parsedDigest ? { digest: parsedDigest } : {}),
         });
         return {
           payload: result,

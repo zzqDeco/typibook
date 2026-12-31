@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import type {
   BiTemporalAssertion,
+  ChapterDigest,
   DerivedIndexPort,
   DocumentFrontmatter,
   FoldedSymbolState,
@@ -83,6 +84,17 @@ interface SurvivorRow {
 interface FtsRow {
   span_id: string;
   bm25_score: number;
+}
+
+interface ChapterDigestRow {
+  doc_id: string;
+  workspace_id: string;
+  tick: number;
+  content_hash: string;
+  digest: string;
+  key_beats_json: string;
+  source: "checkpoint_agent" | "heuristic";
+  updated_at: string;
 }
 
 /**
@@ -173,6 +185,18 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
         payload_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_assertions_tick ON assertions(tick);
+
+      CREATE TABLE IF NOT EXISTS chapter_digests (
+        doc_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        tick INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        digest TEXT NOT NULL,
+        key_beats_json TEXT NOT NULL,
+        source TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chapter_digests_tick ON chapter_digests(tick);
     `);
   }
 
@@ -275,6 +299,71 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
     });
 
     tx();
+  }
+
+  async deleteDocument(docId: string): Promise<void> {
+    const tx = this.db.transaction(() => {
+      this.db.run("DELETE FROM spans_fts WHERE doc_id = ?", [docId]);
+      this.db.run("DELETE FROM span_vectors WHERE doc_id = ?", [docId]);
+      this.db.run("DELETE FROM spans WHERE doc_id = ?", [docId]);
+      this.db.run("DELETE FROM chapter_digests WHERE doc_id = ?", [docId]);
+      this.db.run("DELETE FROM documents WHERE doc_id = ?", [docId]);
+    });
+    tx();
+  }
+
+  private rowToChapterDigest(row: ChapterDigestRow): ChapterDigest {
+    return {
+      docId: row.doc_id,
+      workspaceId: row.workspace_id,
+      tick: row.tick,
+      contentHash: row.content_hash,
+      digest: row.digest,
+      keyBeats: JSON.parse(row.key_beats_json) as string[],
+      source: row.source,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  async upsertChapterDigest(digest: ChapterDigest): Promise<void> {
+    this.db.run(
+      `INSERT OR REPLACE INTO chapter_digests (
+        doc_id, workspace_id, tick, content_hash, digest, key_beats_json, source, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        digest.docId,
+        digest.workspaceId,
+        digest.tick,
+        digest.contentHash,
+        digest.digest,
+        JSON.stringify(digest.keyBeats),
+        digest.source,
+        digest.updatedAt,
+      ],
+    );
+  }
+
+  async getChapterDigest(docId: string): Promise<ChapterDigest | null> {
+    const row = this.db
+      .query<ChapterDigestRow, [string]>("SELECT * FROM chapter_digests WHERE doc_id = ?")
+      .get(docId);
+    return row ? this.rowToChapterDigest(row) : null;
+  }
+
+  async listChapterDigests(maxTick?: number): Promise<ChapterDigest[]> {
+    const rows =
+      maxTick !== undefined
+        ? this.db
+            .query<ChapterDigestRow, [number]>(
+              "SELECT * FROM chapter_digests WHERE tick <= ? ORDER BY tick ASC, doc_id ASC",
+            )
+            .all(maxTick)
+        : this.db
+            .query<ChapterDigestRow, []>(
+              "SELECT * FROM chapter_digests ORDER BY tick ASC, doc_id ASC",
+            )
+            .all();
+    return rows.map((r) => this.rowToChapterDigest(r));
   }
 
   async getDocument(docId: string): Promise<ParsedDocument | null> {
@@ -548,6 +637,7 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
     const docs = await this.listDocuments();
     const syms = await this.listSymbols();
     const assertions = await this.listAssertions({ maxTick: asOfTick });
+    const digests = await this.listChapterDigests(asOfTick);
 
     return buildMacroMap({
       workspaceId: this.workspaceId,
@@ -556,6 +646,7 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
       docs,
       symbols: syms,
       assertions,
+      digests,
     });
   }
 
@@ -564,6 +655,7 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
       this.db.run("DELETE FROM spans_fts;");
       this.db.run("DELETE FROM span_vectors;");
       this.db.run("DELETE FROM spans;");
+      this.db.run("DELETE FROM chapter_digests;");
       this.db.run("DELETE FROM documents;");
       this.db.run("DELETE FROM symbols;");
       this.db.run("DELETE FROM assertions;");

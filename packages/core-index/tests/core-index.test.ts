@@ -633,4 +633,97 @@ describe("SqliteIndexAdapter & InMemoryIndexAdapter 0% future leakage", () => {
       await idx.close();
     }
   });
+
+  test("rolling chapter digests enforce 0% future leakage, precedence, and deleteDocument cleanup on SQLite & InMemory", async () => {
+    const adapters = [
+      new SqliteIndexAdapter(":memory:", { workspaceId: "ws_digest" }),
+      new InMemoryIndexAdapter({ workspaceId: "ws_digest" }),
+    ];
+
+    const docWithFm = makeDoc({
+      docId: "ch1",
+      tick: 1,
+      title: "第一章",
+      frontmatter: { summary: "作者手写精炼摘要" },
+      spans: [makeSpan("ch1", 0, "开篇正文第一句。")],
+    });
+    const docWithDigest = makeDoc({
+      docId: "ch2",
+      tick: 2,
+      title: "第二章",
+      spans: [
+        makeSpan("ch2", 0, "第二章开端下雨了。"),
+        makeSpan("ch2", 1, "第二章结尾发现了旧账本。"),
+      ],
+    });
+    const docFuture = makeDoc({
+      docId: "ch3",
+      tick: 3,
+      title: "第三章",
+      spans: [makeSpan("ch3", 0, "未来章节剧透：真凶现身。")],
+    });
+
+    for (const idx of adapters) {
+      try {
+        await idx.upsertDocument(docWithFm);
+        await idx.upsertDocument(docWithDigest);
+        await idx.upsertDocument(docFuture);
+
+        await idx.upsertChapterDigest({
+          docId: "ch1",
+          workspaceId: "ws_digest",
+          tick: 1,
+          contentHash: docWithFm.meta.contentHash,
+          digest: "被人工摘要覆盖的结算摘要",
+          keyBeats: ["节拍A"],
+          source: "checkpoint_agent",
+          updatedAt: "2026-12-31T00:00:00Z",
+        });
+        await idx.upsertChapterDigest({
+          docId: "ch2",
+          workspaceId: "ws_digest",
+          tick: 2,
+          contentHash: docWithDigest.meta.contentHash,
+          digest: "雨夜发现关键旧账本，暗流进一步汇聚。",
+          keyBeats: ["雨夜入屋", "发现旧账本"],
+          source: "checkpoint_agent",
+          updatedAt: "2026-12-31T00:00:00Z",
+        });
+        await idx.upsertChapterDigest({
+          docId: "ch3",
+          workspaceId: "ws_digest",
+          tick: 3,
+          contentHash: docFuture.meta.contentHash,
+          digest: "未来剧透摘要：真凶正是掌柜。",
+          keyBeats: ["真凶揭晓"],
+          source: "checkpoint_agent",
+          updatedAt: "2026-12-31T00:00:00Z",
+        });
+
+        // 0% future leakage in listChapterDigests(2) and computeMacroMap(2)
+        const digestsAt2 = await idx.listChapterDigests(2);
+        expect(digestsAt2.map((d) => d.docId)).toEqual(["ch1", "ch2"]);
+
+        const macroAt2 = await idx.computeMacroMap(2, "北极星");
+        expect(macroAt2.chapters).toHaveLength(2);
+        // Precedence: frontmatter summary > checkpoint_agent digest
+        expect(macroAt2.chapters[0].summary).toBe("作者手写精炼摘要");
+        expect(macroAt2.chapters[0].digestSource).toBe("frontmatter");
+        // Checkpoint agent digest used when frontmatter.summary absent
+        expect(macroAt2.chapters[1].summary).toBe("雨夜发现关键旧账本，暗流进一步汇聚。");
+        expect(macroAt2.chapters[1].digestSource).toBe("checkpoint_agent");
+        expect(macroAt2.chapters[1].keyBeats).toEqual(["雨夜入屋", "发现旧账本"]);
+        expect(JSON.stringify(macroAt2)).not.toContain("真凶正是掌柜");
+
+        // deleteDocument removes doc, spans, search hits, and digest atomically
+        await idx.deleteDocument("ch2");
+        expect(await idx.getDocument("ch2")).toBeNull();
+        expect(await idx.getChapterDigest("ch2")).toBeNull();
+        const hits = await idx.searchAsOf("旧账本", { maxTick: 3 });
+        expect(hits.some((h) => h.docId === "ch2")).toBe(false);
+      } finally {
+        await idx.close();
+      }
+    }
+  });
 });

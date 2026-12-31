@@ -919,8 +919,13 @@ describe("MockAgentRuntimeAdapter", () => {
   });
 
   test("executes checkpoint_linter task calling getCheckpointMaterial and submitCheckpointFindings", async () => {
-    let capturedFindings: { assertionsCount: number; diagnosticsCount: number; quote: string } | null =
-      null;
+    let capturedFindings: {
+      assertionsCount: number;
+      diagnosticsCount: number;
+      quote: string;
+      digestSummary?: string;
+      digestBeatsCount?: number;
+    } | null = null;
 
     const result = await mockRuntime.executeMediatedTask({
       runId: "mock-lint-1",
@@ -961,6 +966,8 @@ describe("MockAgentRuntimeAdapter", () => {
             assertionsCount: input.assertions.length,
             diagnosticsCount: input.diagnostics.length,
             quote: input.diagnostics[0]?.quote ?? "",
+            digestSummary: input.digest?.summary,
+            digestBeatsCount: input.digest?.keyBeats?.length,
           };
           return {
             accepted: true,
@@ -976,6 +983,8 @@ describe("MockAgentRuntimeAdapter", () => {
     expect(capturedFindings).not.toBeNull();
     expect(capturedFindings!.assertionsCount).toBe(1);
     expect(capturedFindings!.diagnosticsCount).toBe(1);
+    expect(capturedFindings!.digestSummary).toContain("Lin carried the rusted lantern");
+    expect(capturedFindings!.digestBeatsCount).toBe(1);
     expect("Lin carried the rusted lantern down the stone steps.").toContain(
       capturedFindings!.quote,
     );

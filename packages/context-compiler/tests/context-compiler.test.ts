@@ -570,4 +570,51 @@ describe("compileWorkspaceContext & ZoomProjector", () => {
     const futureAliasArc = await futureTestProjector.traceSymbolArc("北境世子");
     expect(futureAliasArc.symbol).toBeNull();
   });
+
+  test("pseudonymizes rolling ChapterDigest summary and keyBeats inside compiled MacroMap", async () => {
+    const { index, doc2 } = await buildFixtureIndex();
+    await index.upsertChapterDigest({
+      docId: "ch1",
+      workspaceId: "ws_novel",
+      tick: 1,
+      contentHash: "hash_ch1",
+      digest: "阿青在客栈廊下偶遇灰衣客并收起青玉。",
+      keyBeats: ["阿青雨夜入客栈", "阿青暗藏疑虑"],
+      source: "checkpoint_agent",
+      updatedAt: "2026-12-31T00:00:00Z",
+    });
+
+    const vault = new InMemoryPseudonymVault([
+      { realName: "阿青", alias: "林某", category: "person" },
+    ]);
+
+    const compiled = await compileWorkspaceContext({
+      taskId: "t_digest_mask",
+      workspaceId: "ws_novel",
+      genrePack: defaultGenrePack,
+      targetDoc: doc2,
+      index,
+      styleSpec: defaultStyleSpec,
+      northStar: "北极星",
+      vault,
+      viewToken: {
+        tokenId: "vt_digest_mask",
+        workspaceId: "ws_novel",
+        maxTick: 2,
+        povSymbolId: "sym_aqing",
+        transparencyMode: "authorial_irony",
+        privacyPolicy: "pseudonymize",
+        allowZoomPulls: true,
+        maxPulls: 3,
+      },
+    });
+
+    const ch1Node = compiled.macroMap.chapters.find((c) => c.docId === "ch1");
+    expect(ch1Node).toBeDefined();
+    expect(ch1Node?.digestSource).toBe("checkpoint_agent");
+    expect(ch1Node?.summary).toContain("林某");
+    expect(ch1Node?.summary).not.toContain("阿青");
+    expect(ch1Node?.keyBeats?.every((b) => !b.includes("阿青"))).toBe(true);
+    expect(ch1Node?.keyBeats?.[0]).toContain("林某");
+  });
 });

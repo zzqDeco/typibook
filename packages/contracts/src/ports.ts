@@ -3,6 +3,7 @@ import type {
   AgentRoleConfig,
   BiTemporalAssertion,
   BlindReaderGuess,
+  ChapterDigest,
   CompiledWorkspace,
   ContextTraceSnapshot,
   DecisionRecord,
@@ -53,8 +54,13 @@ export interface WorkspaceStoragePort {
 
 export interface DerivedIndexPort {
   upsertDocument(doc: ParsedDocument): Promise<void>;
+  deleteDocument(docId: string): Promise<void>;
   getDocument(docId: string): Promise<ParsedDocument | null>;
   listDocuments(): Promise<ParsedDocument[]>;
+
+  upsertChapterDigest(digest: ChapterDigest): Promise<void>;
+  getChapterDigest(docId: string): Promise<ChapterDigest | null>;
+  listChapterDigests(maxTick?: number): Promise<ChapterDigest[]>;
 
   upsertSymbol(symbol: SymbolNode): Promise<void>;
   listSymbols(): Promise<SymbolNode[]>;
@@ -97,6 +103,36 @@ export interface TraceStorePort {
   getTrace(traceId: string): Promise<ContextTraceSnapshot | null>;
 }
 
+export interface PersistedProposalTarget {
+  proposalId: string;
+  path: string;
+  tick: number;
+}
+
+export interface PersistedUndoEntry {
+  docId: string;
+  previousRawText: string;
+  proposalId: string;
+}
+
+export interface WorkspaceStateSnapshot {
+  version: 1;
+  workspaceId: string;
+  updatedAt: string;
+  proposals: Proposal[];
+  docTargets: PersistedProposalTarget[];
+  undoStacks: PersistedUndoEntry[];
+  nonRuleDiagnostics: Diagnostic[];
+  chapterDigests: ChapterDigest[];
+  extractedAssertions: BiTemporalAssertion[];
+}
+
+export interface WorkspaceStateCachePort {
+  loadState(): Promise<WorkspaceStateSnapshot | null>;
+  saveState(snapshot: WorkspaceStateSnapshot): Promise<void>;
+  clearState(): Promise<void>;
+}
+
 export type MediatedTaskKind = "writer" | "checkpoint_linter" | "blind_reader";
 
 export interface ProseSubmissionInput {
@@ -129,6 +165,10 @@ export interface CheckpointFindingsInput {
     message: string;
     suggestion?: string;
   }>;
+  digest?: {
+    summary: string;
+    keyBeats?: string[];
+  };
 }
 
 export interface MediatedToolHandlers {
