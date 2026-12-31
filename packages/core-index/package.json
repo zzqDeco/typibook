@@ -8,7 +8,9 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@typibook/contracts": "workspace:*",
+    "@typibook/contracts": "workspace:*"
+  },
+  "devDependencies": {
     "@typibook/core-text": "workspace:*"
   }
 }
