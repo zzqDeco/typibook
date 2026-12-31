@@ -33,6 +33,7 @@ import type {
   RunCheckpointRequest,
   RunCheckpointResponse,
   RunWriterTaskRequest,
+  RuntimeMode,
   SaveDocumentRequest,
   ToggleSpanMetaRequest,
   TraceStorePort,
@@ -77,8 +78,8 @@ import {
 } from "@typibook/context-compiler";
 import {
   AcpRuntimeAdapter,
-  createFxRoleConfig,
-  detectFxHarnessStatus,
+  createAcpRoleConfig,
+  detectAcpHarnessStatus,
   MockAgentRuntimeAdapter,
 } from "@typibook/acp-harness";
 import { getGenrePack } from "./genre-packs";
@@ -112,7 +113,7 @@ interface WorkspaceSlot {
 export interface TypibookEngineOptions {
   acpRuntime?: AgentRuntimePort;
   mockRuntime?: AgentRuntimePort;
-  defaultRuntime?: "fx" | "mock";
+  defaultRuntime?: RuntimeMode;
 }
 
 function nextId(prefix: string): string {
@@ -186,12 +187,12 @@ export class TypibookEngine {
   private readonly workspaces = new Map<string, WorkspaceSlot>();
   private readonly acpRuntime: AgentRuntimePort;
   private readonly mockRuntime: AgentRuntimePort;
-  private readonly defaultRuntime: "fx" | "mock";
+  private readonly defaultRuntime: RuntimeMode;
 
   constructor(options: TypibookEngineOptions = {}) {
     this.acpRuntime = options.acpRuntime ?? new AcpRuntimeAdapter();
     this.mockRuntime = options.mockRuntime ?? new MockAgentRuntimeAdapter();
-    this.defaultRuntime = options.defaultRuntime ?? "fx";
+    this.defaultRuntime = options.defaultRuntime ?? "acp";
   }
 
   private getSlot(workspaceId: string): WorkspaceSlot {
@@ -204,7 +205,7 @@ export class TypibookEngine {
 
   private pickRuntime(
     slot: WorkspaceSlot,
-    override?: "fx" | "mock",
+    override?: RuntimeMode,
   ): AgentRuntimePort {
     const target = override ?? (slot.useMockRuntime ? "mock" : this.defaultRuntime);
     return target === "mock" ? this.mockRuntime : this.acpRuntime;
@@ -456,9 +457,9 @@ export class TypibookEngine {
       privacy: req.privacy ?? pack.defaultPrivacy,
       transparencyMode: req.transparencyMode ?? pack.defaultTransparency,
       agents: {
-        writer: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-        extractor: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-        blind_reader: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+        writer: createAcpRoleConfig({ agentId: "acp-writer" }),
+        extractor: createAcpRoleConfig({ agentId: "acp-extractor" }),
+        blind_reader: createAcpRoleConfig({ agentId: "acp-blind-reader" }),
       },
     };
     await storage.writeConfig(config);
@@ -751,7 +752,11 @@ export class TypibookEngine {
   }
 
   async getHarnessStatus(): Promise<HarnessStatus> {
-    const status = await detectFxHarnessStatus();
+    const cachedOptions =
+      this.acpRuntime instanceof AcpRuntimeAdapter
+        ? this.acpRuntime.getDiscoveredConfigOptions()
+        : [];
+    const status = await detectAcpHarnessStatus(undefined, cachedOptions);
     return {
       ...status,
       defaultRuntime: this.defaultRuntime,
@@ -843,14 +848,40 @@ export class TypibookEngine {
     }
     if (req.privacy) config.privacy = req.privacy;
     if (req.transparencyMode) config.transparencyMode = req.transparencyMode;
-    if (req.model || req.effort) {
+    if (req.provider !== undefined || req.model !== undefined || req.effort !== undefined) {
       const currentWriter =
-        config.agents.writer ?? createFxRoleConfig({ model: "gemini-3.5-flash-lite" });
-      config.agents.writer = createFxRoleConfig({
+        config.agents.writer ?? createAcpRoleConfig({ agentId: "acp-writer" });
+      config.agents.writer = createAcpRoleConfig({
         ...currentWriter,
-        ...(req.model ? { model: req.model } : {}),
-        ...(req.effort ? { effort: req.effort } : {}),
+        ...(req.provider !== undefined
+          ? { provider: req.provider.trim() || undefined }
+          : {}),
+        ...(req.model !== undefined ? { model: req.model.trim() || undefined } : {}),
+        ...(req.effort !== undefined ? { effort: req.effort.trim() || undefined } : {}),
       });
+    }
+    if (req.agents) {
+      for (const roleKey of ["writer", "extractor", "blind_reader"] as const) {
+        const patch = req.agents[roleKey];
+        if (!patch) continue;
+        const existingRole =
+          config.agents[roleKey] ?? createAcpRoleConfig({ agentId: `acp-${roleKey}` });
+        config.agents[roleKey] = createAcpRoleConfig({
+          ...existingRole,
+          ...patch,
+          agentId: patch.agentId?.trim() || existingRole.agentId,
+          command: patch.command?.trim() || existingRole.command,
+          args: patch.args ?? existingRole.args,
+          provider:
+            patch.provider !== undefined
+              ? patch.provider.trim() || undefined
+              : existingRole.provider,
+          model:
+            patch.model !== undefined ? patch.model.trim() || undefined : existingRole.model,
+          effort:
+            patch.effort !== undefined ? patch.effort.trim() || undefined : existingRole.effort,
+        });
+      }
     }
     if (req.useMockRuntime !== undefined) {
       slot.useMockRuntime = req.useMockRuntime;
@@ -1388,12 +1419,16 @@ export class TypibookEngine {
     const outlineProposals: Proposal[] = [];
 
     const roleConfigBase: AgentRoleConfig =
-      config.agents.writer ??
-      createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" });
-    const roleConfig: AgentRoleConfig = createFxRoleConfig({
+      config.agents.writer ?? createAcpRoleConfig({ agentId: "acp-writer" });
+    const roleConfig: AgentRoleConfig = createAcpRoleConfig({
       ...roleConfigBase,
-      ...(req.model ? { model: req.model } : {}),
-      ...(req.effort ? { effort: req.effort } : {}),
+      ...(req.command ? { command: req.command } : {}),
+      ...(req.args ? { args: req.args } : {}),
+      ...(req.provider !== undefined
+        ? { provider: req.provider.trim() || undefined }
+        : {}),
+      ...(req.model !== undefined ? { model: req.model.trim() || undefined } : {}),
+      ...(req.effort !== undefined ? { effort: req.effort.trim() || undefined } : {}),
     });
 
     const handlers: MediatedToolHandlers = {
@@ -1585,6 +1620,9 @@ export class TypibookEngine {
           instruction: req.instruction,
           targetSpanId: req.targetSpanId,
           mode: req.mode,
+          command: req.variantA.command,
+          args: req.variantA.args,
+          provider: req.variantA.provider,
           model: req.variantA.model,
           effort: req.variantA.effort,
           runtimeOverride: req.variantA.runtime,
@@ -1599,6 +1637,9 @@ export class TypibookEngine {
           instruction: req.instruction,
           targetSpanId: req.targetSpanId,
           mode: req.mode,
+          command: req.variantB.command,
+          args: req.variantB.args,
+          provider: req.variantB.provider,
           model: req.variantB.model,
           effort: req.variantB.effort,
           runtimeOverride: req.variantB.runtime,
@@ -1684,10 +1725,13 @@ export class TypibookEngine {
       })),
     };
 
-    const roleConfig = createFxRoleConfig({
+    const roleConfig = createAcpRoleConfig({
       ...(config.agents.extractor ?? {}),
-      model: req.model ?? config.agents.extractor?.model ?? "gemini-3.5-flash-lite",
-      effort: "low",
+      agentId: config.agents.extractor?.agentId ?? "acp-extractor",
+      ...(req.provider !== undefined
+        ? { provider: req.provider.trim() || undefined }
+        : {}),
+      ...(req.model !== undefined ? { model: req.model.trim() || undefined } : {}),
     });
 
     let acceptedFacts: BiTemporalAssertion[] = [];
@@ -1941,10 +1985,13 @@ export class TypibookEngine {
       leakedEarly: false,
     };
 
-    const roleConfig = createFxRoleConfig({
+    const roleConfig = createAcpRoleConfig({
       ...(config.agents.blind_reader ?? {}),
-      model: req.model ?? config.agents.blind_reader?.model ?? "gemini-3.5-flash-lite",
-      effort: "low",
+      agentId: config.agents.blind_reader?.agentId ?? "acp-blind-reader",
+      ...(req.provider !== undefined
+        ? { provider: req.provider.trim() || undefined }
+        : {}),
+      ...(req.model !== undefined ? { model: req.model.trim() || undefined } : {}),
     });
 
     const handlers: MediatedToolHandlers = {

@@ -4,12 +4,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createTypibookClient, type TypibookClient } from "../packages/client-sdk/src/index";
 import {
-  detectFxHarnessStatus,
+  detectAcpHarnessStatus,
   verifySandboxBlocksPath,
 } from "../packages/acp-harness/src/index";
 import { TypibookEngine, TypibookHttpServer } from "../packages/engine/src/index";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const LIVE_ACP_MODEL = process.env.TYPIBOOK_ACP_MODEL || undefined;
+const LIVE_ACP_PROVIDER = process.env.TYPIBOOK_ACP_PROVIDER || undefined;
 
 function copyDirSync(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true });
@@ -22,7 +24,7 @@ function copyDirSync(src: string, dest: string): void {
   }
 }
 
-describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal + Privacy + Blind Reader)", () => {
+describe("Live ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal + Privacy + Blind Reader)", () => {
   let tmpRoot: string;
   let novelDir: string;
   let diaryDir: string;
@@ -31,13 +33,13 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
   let client: TypibookClient;
 
   beforeAll(async () => {
-    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "typibook-fx-live-"));
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "typibook-acp-live-"));
     novelDir = path.join(tmpRoot, "jiangnan-rain-novel");
     diaryDir = path.join(tmpRoot, "winter-notes-collection");
     copyDirSync(path.join(REPO_ROOT, "examples", "jiangnan-rain-novel"), novelDir);
     copyDirSync(path.join(REPO_ROOT, "examples", "winter-notes-collection"), diaryDir);
 
-    engine = new TypibookEngine({ defaultRuntime: "fx" });
+    engine = new TypibookEngine({ defaultRuntime: "acp" });
     await engine.openLocalWorkspace(novelDir, { useMockRuntime: false });
     await engine.openLocalWorkspace(diaryDir, { useMockRuntime: false });
 
@@ -52,9 +54,9 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  test("1. verifies fx CLI availability and macOS sandbox-exec blocks direct workspace reads", async () => {
-    const status = await detectFxHarnessStatus();
-    expect(status.fxAvailable).toBe(true);
+  test("1. verifies ACP CLI availability and macOS sandbox-exec blocks direct workspace reads", async () => {
+    const status = await detectAcpHarnessStatus();
+    expect(status.acpAvailable).toBe(true);
     expect(status.sandboxExecAvailable).toBe(true);
 
     const targetFile = path.join(novelDir, "manuscript", "003-暗潮微澜.md");
@@ -63,7 +65,7 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
   });
 
   test(
-    "2. live fx writer uses Typibook HTTP MCP, produces verified Proposal without touching disk until accept, and reverts cleanly",
+    "2. live ACP writer uses Typibook HTTP MCP, produces verified Proposal without touching disk until accept, and reverts cleanly",
     async () => {
       const ch3Path = path.join(novelDir, "manuscript", "003-暗潮微澜.md");
       const originalDiskContent = fs.readFileSync(ch3Path, "utf8");
@@ -76,9 +78,10 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
           instruction:
             "请先调用 get_compiled_workspace 读取上下文，再简短续写一段约80字的克制收尾（让沈阙看着伞骨上的枯叶不动声色回应灰衣客，严禁直呼萧承昭或太子），最后务必调用 submit_prose_proposal 提交提案。",
           mode: "insert_after",
-          model: "gemini-3.5-flash-lite",
+          ...(LIVE_ACP_PROVIDER ? { provider: LIVE_ACP_PROVIDER } : {}),
+          ...(LIVE_ACP_MODEL ? { model: LIVE_ACP_MODEL } : {}),
           effort: "low",
-          runtimeOverride: "fx",
+          runtimeOverride: "acp",
         },
         (ev) => eventTypes.push(ev.type),
       );
@@ -124,16 +127,17 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
   );
 
   test(
-    "3. live fx on winter-notes diary guarantees 0 real-name / private-block leakage outbound and restores real names inbound",
+    "3. live ACP on winter-notes diary guarantees 0 real-name / private-block leakage outbound and restores real names inbound",
     async () => {
       const streamRes = await client.streamWriterTask("winter-notes-collection", {
         docId: "002-2026-12-18-冬夜长谈",
         instruction:
           "请调用 get_compiled_workspace 后，用温和随笔语气续写两句话提到林先生与北城园区的冬夜归途，然后调用 submit_prose_proposal 提交。",
         mode: "insert_after",
-        model: "gemini-3.5-flash-lite",
+        ...(LIVE_ACP_PROVIDER ? { provider: LIVE_ACP_PROVIDER } : {}),
+        ...(LIVE_ACP_MODEL ? { model: LIVE_ACP_MODEL } : {}),
         effort: "low",
-        runtimeOverride: "fx",
+        runtimeOverride: "acp",
       });
 
       expect(streamRes.traceId).toBeTruthy();
@@ -157,20 +161,22 @@ describe("Live fx ACP end-to-end verification (OS sandbox + HTTP MCP + Proposal 
   );
 
   test(
-    "4. live fx checkpoint linter & clean-room blind reader complete via scoped MCP with QuoteVerifier enforcement",
+    "4. live ACP checkpoint linter & clean-room blind reader complete via scoped MCP with QuoteVerifier enforcement",
     async () => {
       const chk = await client.runCheckpoint("jiangnan-rain-novel", {
         docId: "003-暗潮微澜",
-        model: "gemini-3.5-flash-lite",
-        runtimeOverride: "fx",
+        ...(LIVE_ACP_PROVIDER ? { provider: LIVE_ACP_PROVIDER } : {}),
+        ...(LIVE_ACP_MODEL ? { model: LIVE_ACP_MODEL } : {}),
+        runtimeOverride: "acp",
       });
       expect(chk.traceId).toBeTruthy();
       expect(chk.diagnostics.every((d) => d.quoteVerified)).toBe(true);
 
       const blind = await client.runBlindReader("jiangnan-rain-novel", {
         docId: "003-暗潮微澜",
-        model: "gemini-3.5-flash-lite",
-        runtimeOverride: "fx",
+        ...(LIVE_ACP_PROVIDER ? { provider: LIVE_ACP_PROVIDER } : {}),
+        ...(LIVE_ACP_MODEL ? { model: LIVE_ACP_MODEL } : {}),
+        runtimeOverride: "acp",
       });
       expect(blind.traceId).toBeTruthy();
       expect(["certain", "strong", "slight", "no_idea"]).toContain(blind.guess.certainty);

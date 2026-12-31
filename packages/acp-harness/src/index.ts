@@ -17,9 +17,11 @@ export {
 
 export {
   AcpRuntimeAdapter,
-  AVAILABLE_FX_MODELS,
-  createFxRoleConfig,
-  detectFxHarnessStatus,
+  createAcpRoleConfig,
+  detectAcpHarnessStatus,
+  isAllowedTypibookMcpTool,
+  KNOWN_ACP_AGENT_PRESETS,
+  type AcpAgentPreset,
   type AcpRuntimeOptions,
 } from "./acp-runtime";
 

@@ -12,7 +12,7 @@ import type {
   WorkspaceStateSnapshot,
   WorkspaceStoragePort,
 } from "@typibook/contracts";
-import { createFxRoleConfig } from "@typibook/acp-harness";
+import { createAcpRoleConfig } from "@typibook/acp-harness";
 
 function assertSafeRelativePath(rootDir: string, relativePath: string): string {
   const normalized = path.normalize(relativePath).replace(/^[/\\]+/, "");
@@ -124,9 +124,9 @@ export class LocalFsStorageAdapter implements WorkspaceStoragePort {
         privacy: "public",
         transparencyMode: "authorial_irony",
         agents: {
-          writer: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-          extractor: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-          blind_reader: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+          writer: createAcpRoleConfig({ agentId: "acp-writer" }),
+          extractor: createAcpRoleConfig({ agentId: "acp-extractor" }),
+          blind_reader: createAcpRoleConfig({ agentId: "acp-blind-reader" }),
         },
       };
     }
@@ -140,9 +140,9 @@ export class LocalFsStorageAdapter implements WorkspaceStoragePort {
       privacy: parsed.privacy ?? "public",
       transparencyMode: parsed.transparencyMode ?? "authorial_irony",
       agents: parsed.agents ?? {
-        writer: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-        extractor: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
-        blind_reader: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+        writer: createAcpRoleConfig({ agentId: "acp-writer" }),
+        extractor: createAcpRoleConfig({ agentId: "acp-extractor" }),
+        blind_reader: createAcpRoleConfig({ agentId: "acp-blind-reader" }),
       },
     };
   }

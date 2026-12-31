@@ -1,4 +1,5 @@
 import type {
+  AgentRoleConfig,
   BiTemporalAssertion,
   BlindReaderGuess,
   ChapterDigest,
@@ -21,13 +22,17 @@ import type {
   WorkspaceSummary,
 } from "./schemas";
 
+export type RuntimeMode = "acp" | "mock";
+
 export interface UpdateWorkspaceSettingsRequest {
   genre?: GenreId;
   privacy?: PrivacyPolicy;
   transparencyMode?: TransparencyMode;
+  provider?: string;
   model?: string;
   effort?: string;
   useMockRuntime?: boolean;
+  agents?: Partial<Record<"writer" | "extractor" | "blind_reader", Partial<AgentRoleConfig>>>;
 }
 
 export interface CreateDocumentRequest {
@@ -54,9 +59,12 @@ export interface RunWriterTaskRequest {
   instruction: string;
   targetSpanId?: string;
   mode: "replace" | "insert_after";
+  provider?: string;
   model?: string;
   effort?: string;
-  runtimeOverride?: "fx" | "mock";
+  command?: string;
+  args?: string[];
+  runtimeOverride?: RuntimeMode;
 }
 
 export interface RunABCompareRequest {
@@ -64,8 +72,24 @@ export interface RunABCompareRequest {
   instruction: string;
   targetSpanId?: string;
   mode: "replace" | "insert_after";
-  variantA: { label: string; model?: string; effort?: string; runtime?: "fx" | "mock" };
-  variantB: { label: string; model?: string; effort?: string; runtime?: "fx" | "mock" };
+  variantA: {
+    label: string;
+    command?: string;
+    args?: string[];
+    provider?: string;
+    model?: string;
+    effort?: string;
+    runtime?: RuntimeMode;
+  };
+  variantB: {
+    label: string;
+    command?: string;
+    args?: string[];
+    provider?: string;
+    model?: string;
+    effort?: string;
+    runtime?: RuntimeMode;
+  };
 }
 
 export interface ABCompareResponse {
@@ -78,7 +102,8 @@ export interface ABCompareResponse {
 
 export interface RunCheckpointRequest {
   docId: string;
-  runtimeOverride?: "fx" | "mock";
+  runtimeOverride?: RuntimeMode;
+  provider?: string;
   model?: string;
 }
 
@@ -95,7 +120,8 @@ export interface RunBlindReaderRequest {
   docId: string;
   secretId?: string;
   question?: string;
-  runtimeOverride?: "fx" | "mock";
+  runtimeOverride?: RuntimeMode;
+  provider?: string;
   model?: string;
 }
 

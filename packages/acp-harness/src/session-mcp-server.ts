@@ -1,8 +1,22 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type {
   MediatedTaskKind,
   MediatedToolHandlers,
   ZoomPullLog,
 } from "@typibook/contracts";
+
+function readHarnessPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dir, "../package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return parsed.version ?? "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+}
+
+const HARNESS_VERSION = readHarnessPackageVersion();
 
 export interface SessionMcpHooks {
   onZoomPull?: (entry: ZoomPullLog) => void;
@@ -529,7 +543,7 @@ export class SessionMcpServer {
         {
           protocolVersion: requestedVersion,
           capabilities: { tools: {} },
-          serverInfo: { name: "typibook", version: "0.1.0" },
+          serverInfo: { name: "typibook", version: HARNESS_VERSION },
         },
         { "Mcp-Session-Id": token },
       );
