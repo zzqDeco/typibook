@@ -10,12 +10,7 @@ import type {
   TemporalContradiction,
 } from "@typibook/contracts";
 import { buildMacroMap, foldSymbolState } from "./bitemporal-fold";
-import {
-  cosineSimilarity,
-  extractSearchTokens,
-  LocalHashEmbeddingProvider,
-  type EmbeddingProvider,
-} from "./embedder";
+import { expandQueryWithActiveAliases, extractSearchTokens } from "./lexical-tokens";
 import { detectTemporalContradictions } from "./fuzzy-time";
 
 interface IndexedSpanRecord {
@@ -23,29 +18,24 @@ interface IndexedSpanRecord {
   spanId: string;
   tick: number;
   text: string;
-  vector: Float32Array;
   tf: Map<string, number>;
   tokenCount: number;
 }
 
 export interface InMemoryIndexOptions {
   workspaceId?: string;
-  embedder?: EmbeddingProvider;
-  embeddingDims?: number;
 }
 
-const RRF_K = 60;
 const BM25_K1 = 1.5;
 const BM25_B = 0.75;
 
 /**
- * Pure-TS in-memory DerivedIndexPort (100% cloud/serverless/browser safe).
- * Enforces strict filter-first temporal boundaries (`tick <= maxTick`) before
- * lexical BM25 and exact cosine vector scoring + RRF fusion.
+ * Pure-TS in-memory DerivedIndexPort (100% cloud/serverless/browser safe) with zero
+ * embedding/vector dependencies. Enforces strict filter-first temporal boundaries
+ * (`tick <= maxTick`) before alias-expanded lexical BM25 scoring.
  */
 export class InMemoryIndexAdapter implements DerivedIndexPort {
   private workspaceId: string;
-  private readonly embedder: EmbeddingProvider;
   private readonly documents = new Map<string, ParsedDocument>();
   private readonly spansByDoc = new Map<string, IndexedSpanRecord[]>();
   private readonly symbols = new Map<string, SymbolNode>();
@@ -54,8 +44,6 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
 
   constructor(options: InMemoryIndexOptions = {}) {
     this.workspaceId = options.workspaceId ?? "default";
-    this.embedder =
-      options.embedder ?? new LocalHashEmbeddingProvider(options.embeddingDims ?? 128);
   }
 
   async upsertDocument(doc: ParsedDocument): Promise<void> {
@@ -68,13 +56,11 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
       for (const tok of tokens) {
         tf.set(tok, (tf.get(tok) ?? 0) + 1);
       }
-      const vector = await this.embedder.embed(span.text);
       records.push({
         docId: doc.meta.docId,
         spanId: span.spanId,
         tick: doc.meta.tick,
         text: span.text,
-        vector,
         tf,
         tokenCount: tokens.length,
       });
@@ -196,10 +182,14 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
 
     if (survivors.length === 0) return [];
 
-    const queryTokens = Array.from(new Set(extractSearchTokens(trimmed)));
-    const queryVec = await this.embedder.embed(trimmed);
+    const queryTokens = expandQueryWithActiveAliases(
+      trimmed,
+      await this.listSymbols(),
+      options.maxTick,
+    );
+    if (queryTokens.length === 0) return [];
 
-    // Compute BM25 lexical scores strictly within the filtered survivor corpus
+    // Compute pure BM25 lexical scores strictly within the filtered survivor corpus
     const survivorCount = survivors.length;
     const avgDocLen =
       survivors.reduce((acc, s) => acc + s.tokenCount, 0) / Math.max(survivorCount, 1);
@@ -213,86 +203,38 @@ export class InMemoryIndexAdapter implements DerivedIndexPort {
       dfMap.set(qTok, df);
     }
 
-    const bm25Scored: Array<{ spanId: string; score: number }> = [];
-    const vecScored: Array<{ spanId: string; score: number }> = [];
-    const survivorById = new Map<string, IndexedSpanRecord>();
-
+    const scored: Array<{ rec: IndexedSpanRecord; score: number }> = [];
     for (const s of survivors) {
-      survivorById.set(s.spanId, s);
-
       let bm25 = 0;
       for (const qTok of queryTokens) {
         const tf = s.tf.get(qTok) ?? 0;
         if (tf === 0) continue;
         const df = dfMap.get(qTok) ?? 0;
         const idf = Math.log(1 + (survivorCount - df + 0.5) / (df + 0.5));
-        const denom = tf + BM25_K1 * (1 - BM25_B + BM25_B * (s.tokenCount / Math.max(avgDocLen, 1)));
+        const denom =
+          tf + BM25_K1 * (1 - BM25_B + BM25_B * (s.tokenCount / Math.max(avgDocLen, 1)));
         bm25 += idf * ((tf * (BM25_K1 + 1)) / denom);
       }
       if (bm25 > 0) {
-        bm25Scored.push({ spanId: s.spanId, score: bm25 });
-      }
-
-      const sim = cosineSimilarity(queryVec, s.vector);
-      if (sim > 0) {
-        vecScored.push({ spanId: s.spanId, score: sim });
+        scored.push({ rec: s, score: bm25 });
       }
     }
 
-    bm25Scored.sort((a, b) => b.score - a.score || a.spanId.localeCompare(b.spanId));
-    vecScored.sort((a, b) => b.score - a.score || a.spanId.localeCompare(b.spanId));
-
-    const bm25RankMap = new Map<string, number>();
-    bm25Scored.forEach((item, idx) => bm25RankMap.set(item.spanId, idx + 1));
-
-    const vecRankMap = new Map<string, number>();
-    const vecSimMap = new Map<string, number>();
-    vecScored.forEach((item, idx) => {
-      vecRankMap.set(item.spanId, idx + 1);
-      vecSimMap.set(item.spanId, item.score);
-    });
-
-    const candidateIds = new Set<string>([
-      ...bm25RankMap.keys(),
-      ...vecRankMap.keys(),
-    ]);
-
-    const hits: SearchHit[] = [];
-    for (const spanId of candidateIds) {
-      const rec = survivorById.get(spanId);
-      if (!rec) continue;
-      const bm25Rank = bm25RankMap.get(spanId);
-      const vectorRank = vecRankMap.get(spanId);
-
-      // Skip weak pure-hash noise if there is no lexical overlap and cosine is low
-      if (bm25Rank === undefined && (vecSimMap.get(spanId) ?? 0) < 0.22) {
-        continue;
-      }
-
-      const rrfScore =
-        (bm25Rank !== undefined ? 1 / (RRF_K + bm25Rank) : 0) +
-        (vectorRank !== undefined ? 1 / (RRF_K + vectorRank) : 0);
-
-      hits.push({
-        docId: rec.docId,
-        spanId: rec.spanId,
-        tick: rec.tick,
-        text: rec.text,
-        score: rrfScore,
-        ...(bm25Rank !== undefined ? { bm25Rank } : {}),
-        ...(vectorRank !== undefined ? { vectorRank } : {}),
-      });
-    }
-
-    hits.sort(
+    scored.sort(
       (a, b) =>
         b.score - a.score ||
-        (vecSimMap.get(b.spanId) ?? 0) - (vecSimMap.get(a.spanId) ?? 0) ||
-        a.tick - b.tick ||
-        a.spanId.localeCompare(b.spanId),
+        a.rec.tick - b.rec.tick ||
+        a.rec.spanId.localeCompare(b.rec.spanId),
     );
 
-    return hits.slice(0, limit);
+    return scored.slice(0, limit).map((item, idx) => ({
+      docId: item.rec.docId,
+      spanId: item.rec.spanId,
+      tick: item.rec.tick,
+      text: item.rec.text,
+      score: item.score,
+      bm25Rank: idx + 1,
+    }));
   }
 
   async detectTemporalContradictions(maxTick?: number): Promise<TemporalContradiction[]> {

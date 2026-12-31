@@ -12,9 +12,9 @@ import type {
 } from "@typibook/contracts";
 import {
   buildMacroMap,
-  computeLocalEmbedding,
-  cosineSimilarity,
   detectTemporalContradictions,
+  expandQueryWithActiveAliases,
+  extractSearchTokens,
   foldSymbolState,
   InMemoryIndexAdapter,
   parseFuzzyTimeExpr,
@@ -445,20 +445,72 @@ describe("bitemporal-fold and MacroMap", () => {
   });
 });
 
-describe("embedder", () => {
-  test("produces deterministic L2-normalized vectors with higher similarity for related text", () => {
-    const v1 = computeLocalEmbedding("玄铁断剑在青石雨巷中泛着寒光");
-    const v2 = computeLocalEmbedding("雨巷青石板上落着那柄玄铁断剑");
-    const v3 = computeLocalEmbedding("quantum spaceship orbital mechanics");
+describe("lexical-tokens & alias-expanded BM25", () => {
+  test("extracts CJK unigrams/bigrams and Latin tokens deterministically and expands active aliases without future leakage", async () => {
+    const tokens = extractSearchTokens("玄铁断剑与 OldHarbor 01");
+    expect(tokens).toContain("玄铁");
+    expect(tokens).toContain("断剑");
+    expect(tokens).toContain("oldharbor");
+    expect(tokens).toContain("01");
 
-    expect(v1.length).toBe(128);
-    expect(computeLocalEmbedding("玄铁断剑在青石雨巷中泛着寒光")).toEqual(v1);
+    const openSym: SymbolNode = {
+      id: "sym_blade",
+      workspaceId: "ws1",
+      kind: "item",
+      canonicalName: "青玉玦",
+      aliases: [
+        { alias: "残玉", fromTick: 1 },
+        { alias: "皇陵印信", fromTick: 4 },
+      ],
+      secretTier: "open",
+      description: "旧朝信物",
+      attributes: {},
+    };
 
-    let normSq = 0;
-    for (const x of v1) normSq += x * x;
-    expect(Math.abs(Math.sqrt(normSq) - 1)).toBeLessThan(1e-5);
+    const secretSym: SymbolNode = {
+      id: "sym_hidden",
+      workspaceId: "ws1",
+      kind: "character",
+      canonicalName: "萧承昭",
+      aliases: [{ alias: "灰衣客", fromTick: 1 }],
+      secretTier: "top_secret",
+      description: "隐姓埋名",
+      attributes: {},
+    };
 
-    expect(cosineSimilarity(v1, v2)).toBeGreaterThan(cosineSimilarity(v1, v3));
+    // At maxTick=2: open symbol expands active alias ("残玉"), NOT future alias ("皇陵印信")
+    const expandedOpen = expandQueryWithActiveAliases("青玉玦", [openSym, secretSym], 2);
+    expect(expandedOpen).toContain("残玉");
+    expect(expandedOpen).not.toContain("皇陵");
+
+    // Secret alias query MUST NOT expand into top_secret canonicalName
+    const expandedSecret = expandQueryWithActiveAliases("灰衣客", [openSym, secretSym], 2);
+    expect(expandedSecret).toContain("灰衣");
+    expect(expandedSecret).not.toContain("承昭");
+
+    // Verify end-to-end alias-expanded BM25 recall on both SQLite and InMemory
+    for (const idx of [
+      new SqliteIndexAdapter(":memory:", { workspaceId: "ws_alias" }),
+      new InMemoryIndexAdapter({ workspaceId: "ws_alias" }),
+    ]) {
+      try {
+        await idx.upsertSymbol(openSym);
+        await idx.upsertDocument(
+          makeDoc({
+            docId: "ch1",
+            tick: 1,
+            title: "第一章",
+            spans: [makeSpan("ch1", 0, "他贴身藏着一枚温热的残玉。")],
+          }),
+        );
+        const hits = await idx.searchAsOf("青玉玦", { maxTick: 2 });
+        expect(hits.length).toBeGreaterThanOrEqual(1);
+        expect(hits[0].docId).toBe("ch1");
+        expect(hits[0].bm25Rank).toBe(1);
+      } finally {
+        await idx.close();
+      }
+    }
   });
 });
 
