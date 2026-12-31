@@ -28,11 +28,14 @@ describe("@typibook/client-sdk", () => {
           ok: true,
           version: "0.1.0",
           harness: {
-            fxAvailable: true,
+            acpAvailable: true,
+            defaultAgentId: "custom-acp",
+            discoveredAgents: [],
+            discoveredConfigOptions: [],
             sandboxExecAvailable: true,
             activeProcesses: 0,
-            defaultRuntime: "fx",
-            availableModels: ["gemini-3.5-flash-lite"],
+            defaultRuntime: "acp",
+            availableModels: ["demo-model"],
           },
         });
       }
@@ -114,7 +117,7 @@ describe("@typibook/client-sdk", () => {
 
     const health = await client.getHealth();
     expect(health.ok).toBe(true);
-    expect(health.harness.fxAvailable).toBe(true);
+    expect(health.harness.acpAvailable).toBe(true);
 
     const workspaces = await client.listWorkspaces();
     expect(workspaces).toHaveLength(1);
@@ -198,7 +201,7 @@ describe("@typibook/client-sdk", () => {
         reasons: [],
       },
       agentId: "writer",
-      modelId: "gemini-3.5-flash-lite",
+      modelId: "demo-model",
       traceId: "trace-99",
       createdAt: "2026-12-30T00:00:00Z",
     };

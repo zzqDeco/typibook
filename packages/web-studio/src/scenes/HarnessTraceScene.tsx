@@ -5,16 +5,20 @@ import {
   EyeOff,
   GitCompare,
   RefreshCw,
+  Save,
   ShieldCheck,
   Terminal,
 } from "lucide-react";
 import type { TypibookClient } from "@typibook/client-sdk";
 import type {
   ABCompareResponse,
+  AgentRoleConfig,
   ContextTraceSnapshot,
   DocumentMeta,
   HarnessStatus,
   ParsedDocument,
+  RuntimeMode,
+  WorkspaceConfig,
 } from "@typibook/contracts";
 import {
   Badge,
@@ -30,6 +34,7 @@ import {
 export interface HarnessTraceSceneProps {
   client: TypibookClient;
   workspaceId: string;
+  workspaceConfig: WorkspaceConfig;
   documents: DocumentMeta[];
   harnessStatus: HarnessStatus | null;
   initialTraceId?: string | null;
@@ -37,14 +42,54 @@ export interface HarnessTraceSceneProps {
   onWorkspaceMutated: () => Promise<void>;
 }
 
-const DEFAULT_MODEL_OPTIONS = [
-  "gemini-3.5-flash-lite",
-  "gemini-4-carbon",
-];
+type RoleKey = "writer" | "extractor" | "blind_reader";
+
+const ROLE_LABELS: Record<RoleKey, { title: string; hint: string }> = {
+  writer: {
+    title: "执笔代理 (writer)",
+    hint: "负责按全息大局上下文润色、续写并提交受检提案",
+  },
+  extractor: {
+    title: "结算提取器 (extractor)",
+    hint: "负责章节定稿后抽取事实、窄问题核查与滚动章节摘要",
+  },
+  blind_reader: {
+    title: "净室盲读试读者 (blind_reader)",
+    hint: "建议配置异构模型或不同厂商代理，检验前文是否过早泄底",
+  },
+};
+
+interface RoleDraft {
+  command: string;
+  argsText: string;
+  provider: string;
+  model: string;
+  effort: string;
+  trust: "local" | "cloud";
+}
+
+function roleToDraft(cfg: AgentRoleConfig | undefined): RoleDraft {
+  return {
+    command: cfg?.command ?? "",
+    argsText: (cfg?.args ?? []).join(" "),
+    provider: cfg?.provider ?? "",
+    model: cfg?.model ?? "",
+    effort: cfg?.effort ?? "",
+    trust: cfg?.trust ?? "cloud",
+  };
+}
+
+function splitArgsText(text: string): string[] {
+  return text
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
 
 export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
   client,
   workspaceId,
+  workspaceConfig,
   documents,
   harnessStatus,
   initialTraceId,
@@ -59,6 +104,22 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
   const [selectedTrace, setSelectedTrace] = useState<ContextTraceSnapshot | null>(null);
   const [loadingTraces, setLoadingTraces] = useState(false);
 
+  // Per-role generic ACP agent drafts
+  const [roleDrafts, setRoleDrafts] = useState<Record<RoleKey, RoleDraft>>(() => ({
+    writer: roleToDraft(workspaceConfig.agents.writer),
+    extractor: roleToDraft(workspaceConfig.agents.extractor),
+    blind_reader: roleToDraft(workspaceConfig.agents.blind_reader),
+  }));
+  const [savingAgents, setSavingAgents] = useState(false);
+
+  useEffect(() => {
+    setRoleDrafts({
+      writer: roleToDraft(workspaceConfig.agents.writer),
+      extractor: roleToDraft(workspaceConfig.agents.extractor),
+      blind_reader: roleToDraft(workspaceConfig.agents.blind_reader),
+    });
+  }, [workspaceConfig]);
+
   // A/B Compare controls
   const sortedDocs = useMemo(
     () => [...documents].sort((a, b) => a.tick - b.tick),
@@ -72,32 +133,76 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
     "增强雨夜现场的微声与人物克制神态，保持金句一字不差，避免任何解释性心理独白。",
   );
 
-  const modelChoices = useMemo(() => {
-    const set = new Set<string>([
-      ...DEFAULT_MODEL_OPTIONS,
-      ...(harnessStatus?.availableModels ?? []),
-    ]);
-    return Array.from(set);
-  }, [harnessStatus]);
-
-  const [variantARuntime, setVariantARuntime] = useState<"fx" | "mock">(
-    harnessStatus?.fxAvailable ? "fx" : "mock",
+  const discoveredModels = useMemo(
+    () => harnessStatus?.availableModels ?? [],
+    [harnessStatus],
   );
-  const [variantAModel, setVariantAModel] = useState<string>(modelChoices[0] ?? "gemini-3.5-flash-lite");
+  const availableAgents = useMemo(
+    () => (harnessStatus?.discoveredAgents ?? []).filter((a) => a.available),
+    [harnessStatus],
+  );
+
+  const [variantARuntime, setVariantARuntime] = useState<RuntimeMode>(
+    harnessStatus?.acpAvailable ? "acp" : "mock",
+  );
+  const [variantAProvider, setVariantAProvider] = useState<string>("");
+  const [variantAModel, setVariantAModel] = useState<string>("");
   const [variantAEffort, setVariantAEffort] = useState<string>("low");
 
-  const [variantBRuntime, setVariantBRuntime] = useState<"fx" | "mock">(
-    harnessStatus?.fxAvailable ? "fx" : "mock",
+  const [variantBRuntime, setVariantBRuntime] = useState<RuntimeMode>(
+    harnessStatus?.acpAvailable ? "acp" : "mock",
   );
-  const [variantBModel, setVariantBModel] = useState<string>(
-    modelChoices[1] ?? modelChoices[0] ?? "gemini-4-carbon",
-  );
+  const [variantBProvider, setVariantBProvider] = useState<string>("");
+  const [variantBModel, setVariantBModel] = useState<string>("");
   const [variantBEffort, setVariantBEffort] = useState<string>("high");
 
   const [blindMode, setBlindMode] = useState(true);
   const [runningAB, setRunningAB] = useState(false);
   const [abResult, setAbResult] = useState<ABCompareResponse | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+
+  const handleSaveRoleMatrix = async () => {
+    setSavingAgents(true);
+    try {
+      await client.updateSettings(workspaceId, {
+        agents: {
+          writer: {
+            command: roleDrafts.writer.command.trim(),
+            args: splitArgsText(roleDrafts.writer.argsText),
+            provider: roleDrafts.writer.provider.trim() || undefined,
+            model: roleDrafts.writer.model.trim() || undefined,
+            effort: roleDrafts.writer.effort.trim() || undefined,
+            trust: roleDrafts.writer.trust,
+          },
+          extractor: {
+            command: roleDrafts.extractor.command.trim(),
+            args: splitArgsText(roleDrafts.extractor.argsText),
+            provider: roleDrafts.extractor.provider.trim() || undefined,
+            model: roleDrafts.extractor.model.trim() || undefined,
+            effort: roleDrafts.extractor.effort.trim() || undefined,
+            trust: roleDrafts.extractor.trust,
+          },
+          blind_reader: {
+            command: roleDrafts.blind_reader.command.trim(),
+            args: splitArgsText(roleDrafts.blind_reader.argsText),
+            provider: roleDrafts.blind_reader.provider.trim() || undefined,
+            model: roleDrafts.blind_reader.model.trim() || undefined,
+            effort: roleDrafts.blind_reader.effort.trim() || undefined,
+            trust: roleDrafts.blind_reader.trust,
+          },
+        },
+      });
+      await onWorkspaceMutated();
+      onNotify("success", "已保存三角色通用 ACP 代理配置至 typibook.yaml。");
+    } catch (err) {
+      onNotify(
+        "error",
+        `保存 ACP 代理配置失败：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setSavingAgents(false);
+    }
+  };
 
   useEffect(() => {
     if (sortedDocs.length > 0 && (!targetDocId || !sortedDocs.some((d) => d.docId === targetDocId))) {
@@ -194,15 +299,17 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
         mode,
         instruction: instruction.trim(),
         variantA: {
-          label: `${variantARuntime} · ${variantAModel} (${variantAEffort})`,
+          label: `${variantARuntime}${variantAProvider ? ` · ${variantAProvider}` : ""}${variantAModel ? ` · ${variantAModel}` : " · 默认模型"} (${variantAEffort})`,
           runtime: variantARuntime,
-          model: variantARuntime === "fx" ? variantAModel : undefined,
+          provider: variantARuntime === "acp" && variantAProvider.trim() ? variantAProvider.trim() : undefined,
+          model: variantARuntime === "acp" && variantAModel.trim() ? variantAModel.trim() : undefined,
           effort: variantAEffort,
         },
         variantB: {
-          label: `${variantBRuntime} · ${variantBModel} (${variantBEffort})`,
+          label: `${variantBRuntime}${variantBProvider ? ` · ${variantBProvider}` : ""}${variantBModel ? ` · ${variantBModel}` : " · 默认模型"} (${variantBEffort})`,
           runtime: variantBRuntime,
-          model: variantBRuntime === "fx" ? variantBModel : undefined,
+          provider: variantBRuntime === "acp" && variantBProvider.trim() ? variantBProvider.trim() : undefined,
+          model: variantBRuntime === "acp" && variantBModel.trim() ? variantBModel.trim() : undefined,
           effort: variantBEffort,
         },
       });
@@ -282,22 +389,26 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
 
   return (
     <div className="studio-page">
-      {/* Live fx ACP Runtime Status Card */}
+      {/* Generic Vendor-Neutral ACP Runtime Status Card */}
       <Card
         tone="elevated"
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Cpu size={15} style={{ color: "var(--tb-accent)" }} />
-            ACP Harness 实时运行态与双锁隔离守卫
+            通用 ACP Harness 实时运行态与双锁隔离守卫
           </span>
         }
-        subtitle="外部编码/写作代理运行于受控 ACP 协议沙箱内，禁止直接读写工作区文件与执行 Shell"
+        subtitle="支持接入任意标准 stdio ACP 代理（Claude Code ACP / Codex / OpenCode / Goose / fx / 自定义命令），严禁直接读写工作区"
         actions={
           harnessStatus ? (
             <StatusPill
-              tone={harnessStatus.fxAvailable ? "success" : "warning"}
-              label={harnessStatus.fxAvailable ? "fx ACP 已就绪" : "Mock 离线演示模式"}
-              detail={harnessStatus.fxVersion ?? harnessStatus.defaultRuntime}
+              tone={harnessStatus.acpAvailable ? "success" : "warning"}
+              label={
+                harnessStatus.acpAvailable
+                  ? `已探测 ${availableAgents.length} 个本地 ACP 代理`
+                  : "未探测到本地 ACP CLI（可自定义命令或使用 Mock）"
+              }
+              detail={harnessStatus.defaultAgentId ?? harnessStatus.defaultRuntime}
             />
           ) : null
         }
@@ -315,23 +426,31 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
             }}
           >
             <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
-              运行时二进制 (fx CLI)
+              本地已探测 ACP 代理
             </span>
-            <strong>
-              {harnessStatus?.fxAvailable
-                ? `已探测 ${harnessStatus.fxVersion ?? ""}`
-                : "未探测到 fx，自动回落 Mock"}
-            </strong>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+              {availableAgents.length > 0 ? (
+                availableAgents.map((agent) => (
+                  <Badge key={agent.id} tone="success" size="sm">
+                    {agent.name}
+                    {agent.version ? ` (${agent.version})` : ""}
+                  </Badge>
+                ))
+              ) : (
+                <Badge tone="warning" size="sm">
+                  仅内置 Mock / 可在下方手填任意 ACP 命令
+                </Badge>
+              )}
+            </div>
             <span
               style={{
                 fontFamily: "var(--tb-font-mono)",
                 fontSize: 11,
                 color: "var(--tb-ink-muted)",
-                wordBreak: "break-all",
               }}
             >
-              {harnessStatus?.fxPath ?? "builtin-mock-runtime"} · 活跃进程：
-              {harnessStatus?.activeProcesses ?? 0}
+              活跃热进程：{harnessStatus?.activeProcesses ?? 0} · 动态发现模型：
+              {discoveredModels.length}
             </span>
           </div>
 
@@ -379,16 +498,197 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
             }}
           >
             <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
-              第二道锁 · ACP 协议工具白名单
+              第二道锁 · 跨客户端角色级 ACP 白名单
             </span>
             <strong style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
               <ShieldCheck size={14} style={{ color: "var(--tb-success)" }} />
-              仅放行受控中介 MCP 工具
+              仅放行当前角色受控 MCP 工具
             </strong>
             <span style={{ fontSize: 12, color: "var(--tb-ink-muted)" }}>
-              默认拒绝所有原生 fs/terminal 权限请求，所有按需拉取均受 ViewToken 与 maxPulls 约束
+              兼容各家 ACP 工具命名空间，默认拒绝所有原生 fs/terminal 及越界角色工具
             </span>
           </div>
+        </div>
+      </Card>
+
+      {/* Per-Role Generic ACP Agent Matrix */}
+      <Card
+        title="角色级通用 ACP 代理配置矩阵 (typibook.yaml)"
+        subtitle="为执笔、结算提取、净室盲读分别绑定任意 ACP CLI、参数与可选模型/Provider（留空则直接沿用该代理自身默认配置）"
+        actions={
+          <Button
+            variant="primary"
+            size="sm"
+            icon={<Save size={13} />}
+            loading={savingAgents}
+            onClick={() => void handleSaveRoleMatrix()}
+          >
+            保存至 typibook.yaml
+          </Button>
+        }
+      >
+        <datalist id="tb-discovered-acp-models">
+          {discoveredModels.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+
+        <div className="studio-grid-3">
+          {(["writer", "extractor", "blind_reader"] as RoleKey[]).map((roleKey) => {
+            const draft = roleDrafts[roleKey];
+            const meta = ROLE_LABELS[roleKey];
+            return (
+              <div
+                key={roleKey}
+                style={{
+                  padding: 12,
+                  borderRadius: "var(--tb-radius-sm)",
+                  background: "var(--tb-bg-subtle)",
+                  border: "1px solid var(--tb-border)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div>
+                  <strong style={{ fontSize: 13 }}>{meta.title}</strong>
+                  <div style={{ fontSize: 11.5, color: "var(--tb-ink-muted)", marginTop: 2 }}>
+                    {meta.hint}
+                  </div>
+                </div>
+
+                {(harnessStatus?.discoveredAgents ?? []).length > 0 ? (
+                  <div className="studio-form-field">
+                    <label className="studio-form-label">快速套用预设 CLI</label>
+                    <Select
+                      ariaLabel={`${roleKey} 预设 ACP 代理`}
+                      value=""
+                      onChange={(presetId) => {
+                        const preset = harnessStatus?.discoveredAgents.find(
+                          (a) => a.id === presetId,
+                        );
+                        if (!preset) return;
+                        setRoleDrafts((prev) => ({
+                          ...prev,
+                          [roleKey]: {
+                            ...prev[roleKey],
+                            command: preset.command,
+                            argsText: preset.defaultArgs.join(" "),
+                          },
+                        }));
+                      }}
+                      options={[
+                        { value: "", label: "选择预设填入命令与参数…" },
+                        ...(harnessStatus?.discoveredAgents ?? []).map((a) => ({
+                          value: a.id,
+                          label: `${a.name}${a.available ? " ✓" : " (未安装)"}`,
+                        })),
+                      ]}
+                    />
+                  </div>
+                ) : null}
+
+                <div className="studio-form-field">
+                  <label className="studio-form-label">ACP 命令 (command)</label>
+                  <input
+                    className="tb-input"
+                    value={draft.command}
+                    onChange={(e) =>
+                      setRoleDrafts((prev) => ({
+                        ...prev,
+                        [roleKey]: { ...prev[roleKey], command: e.target.value },
+                      }))
+                    }
+                    placeholder="如 claude-code-acp / codex / opencode / fx"
+                  />
+                </div>
+
+                <div className="studio-form-field">
+                  <label className="studio-form-label">启动参数 (args，空格分隔)</label>
+                  <input
+                    className="tb-input"
+                    value={draft.argsText}
+                    onChange={(e) =>
+                      setRoleDrafts((prev) => ({
+                        ...prev,
+                        [roleKey]: { ...prev[roleKey], argsText: e.target.value },
+                      }))
+                    }
+                    placeholder="如 acp 或留空"
+                  />
+                </div>
+
+                <div className="studio-grid-2">
+                  <div className="studio-form-field">
+                    <label className="studio-form-label">Provider（可选）</label>
+                    <input
+                      className="tb-input"
+                      value={draft.provider}
+                      onChange={(e) =>
+                        setRoleDrafts((prev) => ({
+                          ...prev,
+                          [roleKey]: { ...prev[roleKey], provider: e.target.value },
+                        }))
+                      }
+                      placeholder="默认留空"
+                    />
+                  </div>
+                  <div className="studio-form-field">
+                    <label className="studio-form-label">Model（可选）</label>
+                    <input
+                      className="tb-input"
+                      list="tb-discovered-acp-models"
+                      value={draft.model}
+                      onChange={(e) =>
+                        setRoleDrafts((prev) => ({
+                          ...prev,
+                          [roleKey]: { ...prev[roleKey], model: e.target.value },
+                        }))
+                      }
+                      placeholder="默认留空"
+                    />
+                  </div>
+                </div>
+
+                <div className="studio-grid-2">
+                  <div className="studio-form-field">
+                    <label className="studio-form-label">Effort（可选）</label>
+                    <input
+                      className="tb-input"
+                      value={draft.effort}
+                      onChange={(e) =>
+                        setRoleDrafts((prev) => ({
+                          ...prev,
+                          [roleKey]: { ...prev[roleKey], effort: e.target.value },
+                        }))
+                      }
+                      placeholder="low / medium / high"
+                    />
+                  </div>
+                  <div className="studio-form-field">
+                    <label className="studio-form-label">信任域</label>
+                    <Select
+                      ariaLabel={`${roleKey} 信任域`}
+                      value={draft.trust}
+                      onChange={(v) =>
+                        setRoleDrafts((prev) => ({
+                          ...prev,
+                          [roleKey]: {
+                            ...prev[roleKey],
+                            trust: v as "local" | "cloud",
+                          },
+                        }))
+                      }
+                      options={[
+                        { value: "cloud", label: "cloud · 遵循脱敏策略" },
+                        { value: "local", label: "local · 本地模型" },
+                      ]}
+                    />
+                  </div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </Card>
 
@@ -468,22 +768,32 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
               }}
             >
               <strong style={{ fontSize: 12.5 }}>方案 A 配置</strong>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr 1fr", gap: 6 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "0.9fr 1fr 1.2fr 0.9fr", gap: 6 }}>
                 <Select
                   ariaLabel="方案 A 运行时"
                   value={variantARuntime}
-                  onChange={(v) => setVariantARuntime(v as "fx" | "mock")}
+                  onChange={(v) => setVariantARuntime(v as RuntimeMode)}
                   options={[
-                    { value: "fx", label: "fx ACP" },
+                    { value: "acp", label: "ACP 代理" },
                     { value: "mock", label: "Mock" },
                   ]}
                 />
-                <Select
-                  ariaLabel="方案 A 模型"
-                  value={variantAModel}
+                <input
+                  className="tb-input"
+                  aria-label="方案 A Provider"
                   disabled={variantARuntime === "mock"}
-                  onChange={setVariantAModel}
-                  options={modelChoices.map((m) => ({ value: m, label: m }))}
+                  value={variantAProvider}
+                  onChange={(e) => setVariantAProvider(e.target.value)}
+                  placeholder="Provider（可选）"
+                />
+                <input
+                  className="tb-input"
+                  aria-label="方案 A 模型"
+                  list="tb-discovered-acp-models"
+                  disabled={variantARuntime === "mock"}
+                  value={variantAModel}
+                  onChange={(e) => setVariantAModel(e.target.value)}
+                  placeholder="Model（留空走默认）"
                 />
                 <Select
                   ariaLabel="方案 A 思考深度"
@@ -510,22 +820,32 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
               }}
             >
               <strong style={{ fontSize: 12.5 }}>方案 B 配置</strong>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr 1fr", gap: 6 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "0.9fr 1fr 1.2fr 0.9fr", gap: 6 }}>
                 <Select
                   ariaLabel="方案 B 运行时"
                   value={variantBRuntime}
-                  onChange={(v) => setVariantBRuntime(v as "fx" | "mock")}
+                  onChange={(v) => setVariantBRuntime(v as RuntimeMode)}
                   options={[
-                    { value: "fx", label: "fx ACP" },
+                    { value: "acp", label: "ACP 代理" },
                     { value: "mock", label: "Mock" },
                   ]}
                 />
-                <Select
-                  ariaLabel="方案 B 模型"
-                  value={variantBModel}
+                <input
+                  className="tb-input"
+                  aria-label="方案 B Provider"
                   disabled={variantBRuntime === "mock"}
-                  onChange={setVariantBModel}
-                  options={modelChoices.map((m) => ({ value: m, label: m }))}
+                  value={variantBProvider}
+                  onChange={(e) => setVariantBProvider(e.target.value)}
+                  placeholder="Provider（可选）"
+                />
+                <input
+                  className="tb-input"
+                  aria-label="方案 B 模型"
+                  list="tb-discovered-acp-models"
+                  disabled={variantBRuntime === "mock"}
+                  value={variantBModel}
+                  onChange={(e) => setVariantBModel(e.target.value)}
+                  placeholder="Model（留空走默认）"
                 />
                 <Select
                   ariaLabel="方案 B 思考深度"
@@ -605,7 +925,7 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
                     <span style={{ fontSize: 12, color: "var(--tb-ink-muted)" }}>
                       {blindMode
                         ? "盲选隐藏中（点击右上角揭晓）"
-                        : `${variantARuntime} · ${variantAModel} (${variantAEffort})`}
+                        : `${variantARuntime}${variantAModel ? ` · ${variantAModel}` : " · 默认模型"} (${variantAEffort})`}
                     </span>
                   </div>
                   {abResult.proposalA ? (
@@ -640,7 +960,7 @@ export const HarnessTraceScene: React.FC<HarnessTraceSceneProps> = ({
                     <span style={{ fontSize: 12, color: "var(--tb-ink-muted)" }}>
                       {blindMode
                         ? "盲选隐藏中（点击右上角揭晓）"
-                        : `${variantBRuntime} · ${variantBModel} (${variantBEffort})`}
+                        : `${variantBRuntime}${variantBModel ? ` · ${variantBModel}` : " · 默认模型"} (${variantBEffort})`}
                     </span>
                   </div>
                   {abResult.proposalB ? (

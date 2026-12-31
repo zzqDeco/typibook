@@ -244,4 +244,27 @@ describe("Architecture decoupling boundaries", () => {
     }
     expect(violations).toEqual([]);
   });
+
+  test("Workspace source packages contain ZERO hardcoded Gemini model or vendor-only ACP lock-in", () => {
+    const forbidden = /\b(gemini-\d[\w.-]*|AVAILABLE_FX_MODELS|createFxRoleConfig|detectFxHarnessStatus|fxAvailable)\b/i;
+    const pkgDirs = fs
+      .readdirSync(PACKAGES_DIR, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+
+    const violations: string[] = [];
+    for (const dirName of pkgDirs) {
+      const files = collectTsFiles(path.join(PACKAGES_DIR, dirName, "src"));
+      for (const file of files) {
+        const rel = path.relative(REPO_ROOT, file);
+        const lines = fs.readFileSync(file, "utf8").split("\n");
+        lines.forEach((line, idx) => {
+          if (forbidden.test(line)) {
+            violations.push(`${rel}:${idx + 1}: ${line.trim()}`);
+          }
+        });
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

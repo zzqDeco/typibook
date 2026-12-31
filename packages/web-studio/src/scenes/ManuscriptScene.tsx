@@ -39,7 +39,8 @@ import {
 } from "@typibook/ui-kit";
 
 export interface RuntimeChoice {
-  runtimeOverride: "fx" | "mock";
+  runtimeOverride: "acp" | "mock";
+  provider?: string;
   model?: string;
 }
 
@@ -323,6 +324,7 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
           instruction,
           targetSpanId,
           mode,
+          provider: runtimeChoice.provider,
           model: runtimeChoice.model,
           runtimeOverride: runtimeChoice.runtimeOverride,
         },

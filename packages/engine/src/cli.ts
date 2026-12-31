@@ -19,7 +19,7 @@ async function main(): Promise<void> {
   const useMock = args.includes("--mock");
 
   const engine = new TypibookEngine({
-    defaultRuntime: useMock ? "mock" : "fx",
+    defaultRuntime: useMock ? "mock" : "acp",
   });
 
   if (cmd === "init") {
@@ -121,7 +121,7 @@ async function main(): Promise<void> {
     }
     const res = await engine.runCheckpoint(wsId, {
       docId: targetDocId,
-      runtimeOverride: useMock ? "mock" : "fx",
+      runtimeOverride: useMock ? "mock" : "acp",
     });
     console.log(JSON.stringify(res, null, 2));
     await engine.dispose();
@@ -148,7 +148,7 @@ async function main(): Promise<void> {
         docId: targetDocId,
         instruction,
         mode: "insert_after",
-        runtimeOverride: useMock ? "mock" : "fx",
+        runtimeOverride: useMock ? "mock" : "acp",
       },
       (ev) => {
         if (ev.type === "status" || ev.type === "mcp_call" || ev.type === "security_block") {

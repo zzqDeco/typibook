@@ -5,32 +5,26 @@ privacy: public
 transparencyMode: authorial_irony
 agents:
   writer:
-    agentId: fx-writer
+    agentId: acp-writer
     command: fx
     args:
       - acp
       - --permission-mode
       - ask
-    model: gemini-3.5-flash-lite
-    effort: low
     trust: cloud
   extractor:
-    agentId: fx-extractor
+    agentId: acp-extractor
     command: fx
     args:
       - acp
       - --permission-mode
       - ask
-    model: gemini-3.5-flash-lite
-    effort: low
     trust: cloud
   blind_reader:
-    agentId: fx-blind-reader
+    agentId: acp-blind-reader
     command: fx
     args:
       - acp
       - --permission-mode
       - ask
-    model: gemini-3.5-flash-lite
-    effort: low
     trust: cloud

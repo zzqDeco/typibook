@@ -9,7 +9,7 @@ import {
   TypibookEngine,
   TypibookHttpServer,
 } from "../src/index";
-import { createFxRoleConfig } from "@typibook/acp-harness";
+import { createAcpRoleConfig } from "@typibook/acp-harness";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 
@@ -51,7 +51,7 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
         genre: "essay",
         privacy: "public",
         transparencyMode: "authorial_irony",
-        agents: { writer: createFxRoleConfig({ model: "gemini-3.5-flash-lite" }) },
+        agents: { writer: createAcpRoleConfig({ command: "custom-acp", args: ["acp"], model: "model-alpha" }) },
       },
       manuscripts: {
         "001-论慢写作.md": "---\ntitle: 论慢写作\ntime_expr: 2026-12-20\n---\n\n慢下来的时候，文字才会显出自己的纹路。\n",
@@ -176,8 +176,8 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
       docId: "003-暗潮微澜",
       instruction: "写一句试探回应",
       mode: "insert_after",
-      variantA: { label: "方案A", runtime: "mock", model: "gemini-3.5-flash-lite" },
-      variantB: { label: "方案B", runtime: "mock", model: "gemini-4-carbon" },
+      variantA: { label: "方案A", runtime: "mock", model: "model-alpha" },
+      variantB: { label: "方案B", runtime: "mock", model: "model-beta" },
     });
     expect(ab.proposalA?.kind).toBe("prose_patch");
     expect(ab.proposalB?.kind).toBe("prose_patch");
@@ -445,5 +445,56 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
       includePrivate: true,
     });
     expect(fullExport.markdown).toContain("体检报告");
+  });
+
+  test("persists heterogeneous per-role vendor-neutral ACP agent configs to typibook.yaml and reloads cleanly", async () => {
+    const matrixDir = path.join(tmpRoot, "acp-matrix-book");
+    const created = await client.initWorkspace({
+      rootPath: matrixDir,
+      name: "多代理协作集",
+      genre: "long-fiction",
+    });
+
+    const updated = await client.updateSettings(created.summary.id, {
+      agents: {
+        writer: {
+          agentId: "claude-writer",
+          command: "claude-code-acp",
+          args: [],
+          provider: "anthropic",
+          model: "claude-sonnet",
+          trust: "cloud",
+        },
+        blind_reader: {
+          agentId: "codex-blind",
+          command: "codex",
+          args: ["acp"],
+          provider: "openai",
+          model: "model-beta",
+          trust: "local",
+        },
+      },
+    });
+
+    const updatedConfig = "config" in updated ? updated.config : updated;
+    expect(updatedConfig.agents.writer?.command).toBe("claude-code-acp");
+    expect(updatedConfig.agents.writer?.args).toEqual([]);
+    expect(updatedConfig.agents.writer?.provider).toBe("anthropic");
+    expect(updatedConfig.agents.writer?.model).toBe("claude-sonnet");
+    expect(updatedConfig.agents.blind_reader?.command).toBe("codex");
+    expect(updatedConfig.agents.blind_reader?.args).toEqual(["acp"]);
+    expect(updatedConfig.agents.blind_reader?.trust).toBe("local");
+
+    // Reload from disk in a fresh engine instance to verify YAML persistence
+    const reloadEngine = new TypibookEngine({ defaultRuntime: "mock" });
+    try {
+      const reloaded = await reloadEngine.openLocalWorkspace(matrixDir, { useMockRuntime: true });
+      expect(reloaded.config.agents.writer?.command).toBe("claude-code-acp");
+      expect(reloaded.config.agents.writer?.model).toBe("claude-sonnet");
+      expect(reloaded.config.agents.blind_reader?.command).toBe("codex");
+      expect(reloaded.config.agents.blind_reader?.provider).toBe("openai");
+    } finally {
+      await reloadEngine.dispose();
+    }
   });
 });

@@ -9,13 +9,14 @@ import type {
 } from "@typibook/contracts";
 import {
   AcpRuntimeAdapter,
-  AVAILABLE_FX_MODELS,
   buildLiteraryAgentsMd,
   buildSeatbeltProfile,
-  createFxRoleConfig,
+  createAcpRoleConfig,
   createSandboxJail,
-  detectFxHarnessStatus,
+  detectAcpHarnessStatus,
   escapeSeatbeltString,
+  isAllowedTypibookMcpTool,
+  KNOWN_ACP_AGENT_PRESETS,
   MockAgentRuntimeAdapter,
   probeSandboxExecAvailable,
   SessionMcpServer,
@@ -511,7 +512,30 @@ async function handleMessage(msg) {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId },
+      result: {
+        sessionId,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            currentValue: "model-alpha",
+            options: [
+              { value: "model-alpha", name: "Model Alpha" },
+              { value: "model-beta", name: "Model Beta" },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "session/set_config_option") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {},
     });
     return;
   }
@@ -804,10 +828,17 @@ async function handleMessage(msg) {
       expect(result.zoomPullLogs).toHaveLength(1);
       expect(result.zoomPullLogs[0].tool).toBe("inspect_macro_map");
 
-      // Verify warm pool kept the process alive for reuse
+      // Verify warm pool kept the process alive for reuse & dynamic configOptions cached
       expect(adapter.activeProcessCount).toBe(1);
+      const discoveredOpts = adapter.getDiscoveredConfigOptions();
+      expect(discoveredOpts).toHaveLength(1);
+      expect(discoveredOpts[0].id).toBe("model");
+      expect(discoveredOpts[0].options.map((o) => o.value)).toEqual([
+        "model-alpha",
+        "model-beta",
+      ]);
 
-      // Run #2 reuses the warm pooled process (no second initialize frame)
+      // Run #2 reuses the warm pooled process (no second initialize frame) & applies session/set_config_option
       const result2 = await adapter.executeMediatedTask({
         runId: "acp-reuse-test-2",
         workspaceId: "ws-demo",
@@ -817,6 +848,7 @@ async function handleMessage(msg) {
           agentId: "fake-acp",
           command: process.execPath,
           args: [fakeServerPath],
+          model: "model-beta",
           trust: "local",
         },
         systemPrompt: "You are a literary writer.",
@@ -835,6 +867,11 @@ async function handleMessage(msg) {
         result2.acpFrames.filter((f) => f.direction === "out" && f.method === "initialize"),
       ).toHaveLength(0);
       expect(
+        result2.acpFrames.filter(
+          (f) => f.direction === "out" && f.method === "session/set_config_option",
+        ),
+      ).toHaveLength(1);
+      expect(
         result2.acpFrames.filter((f) => f.direction === "out" && f.method === "session/prompt"),
       ).toHaveLength(1);
       expect(adapter.activeProcessCount).toBe(1);
@@ -845,28 +882,84 @@ async function handleMessage(msg) {
     }
   });
 
-  test("createFxRoleConfig enforces --permission-mode ask and detectFxHarnessStatus reports models", async () => {
-    const cfg = createFxRoleConfig({
-      agentId: "writer-neon",
-      model: "gemini-4-neon",
-      effort: "high",
-      args: ["acp", "--permission-mode", "full", "--model", "gemini-4-carbon"],
-    });
-    expect(cfg.args).toContain("acp");
-    const pmIdx = cfg.args.indexOf("--permission-mode");
-    expect(pmIdx).toBeGreaterThanOrEqual(0);
-    expect(cfg.args[pmIdx + 1]).toBe("ask");
-    const modelIdx = cfg.args.indexOf("--model");
-    expect(modelIdx).toBeGreaterThanOrEqual(0);
-    expect(cfg.args[modelIdx + 1]).toBe("gemini-4-neon");
-    expect(cfg.args).not.toContain("gemini-4-carbon");
-    expect(cfg.args).toContain("--effort");
-    expect(cfg.args).toContain("high");
+  test("vendor-neutral ACP config normalization, cross-client PermissionGuard, and dynamic status discovery", async () => {
+    // 1. Default config never hardcodes a vendor model
+    const defaultCfg = createAcpRoleConfig();
+    expect(defaultCfg.model).toBeUndefined();
 
-    const status = await detectFxHarnessStatus();
-    expect(status.availableModels).toEqual([...AVAILABLE_FX_MODELS]);
-    expect(typeof status.fxAvailable).toBe("boolean");
-    expect(status.sandboxExecAvailable).toBe(probeSandboxExecAvailable());
+    // 2. Arbitrary custom ACP CLI preserves command, args, env, and provider verbatim
+    const customCfg = createAcpRoleConfig({
+      agentId: "custom-writer",
+      command: "/usr/local/bin/my-acp-cli",
+      args: ["--stdio", "--custom-flag"],
+      env: { MY_ACP_MODE: "literary" },
+      provider: "anthropic",
+      model: "claude-sonnet",
+    });
+    expect(customCfg.command).toBe("/usr/local/bin/my-acp-cli");
+    expect(customCfg.args).toEqual(["--stdio", "--custom-flag"]);
+    expect(customCfg.env).toEqual({ MY_ACP_MODE: "literary" });
+    expect(customCfg.provider).toBe("anthropic");
+    expect(customCfg.model).toBe("claude-sonnet");
+
+    // 3. When command is `fx`, safety normalization enforces `acp --permission-mode ask` and forwards provider/model/effort
+    const fxCfg = createAcpRoleConfig({
+      agentId: "writer-fx",
+      command: "fx",
+      provider: "openai",
+      model: "model-alpha",
+      effort: "high",
+      args: ["acp", "--permission-mode", "full", "--model", "model-old"],
+    });
+    expect(fxCfg.args).toContain("acp");
+    const pmIdx = fxCfg.args.indexOf("--permission-mode");
+    expect(pmIdx).toBeGreaterThanOrEqual(0);
+    expect(fxCfg.args[pmIdx + 1]).toBe("ask");
+    const providerIdx = fxCfg.args.indexOf("--provider");
+    expect(providerIdx).toBeGreaterThanOrEqual(0);
+    expect(fxCfg.args[providerIdx + 1]).toBe("openai");
+    const modelIdx = fxCfg.args.indexOf("--model");
+    expect(modelIdx).toBeGreaterThanOrEqual(0);
+    expect(fxCfg.args[modelIdx + 1]).toBe("model-alpha");
+    expect(fxCfg.args).not.toContain("model-old");
+    expect(fxCfg.args).toContain("--effort");
+    expect(fxCfg.args).toContain("high");
+
+    // 4. Cross-client role-scoped PermissionGuard allows diverse MCP prefixes & blocks native tools and cross-role tools
+    expect(isAllowedTypibookMcpTool("mcp_typibook_get_compiled_workspace", "writer")).toBe(true);
+    expect(isAllowedTypibookMcpTool("mcp__typibook__get_compiled_workspace", "writer")).toBe(true);
+    expect(isAllowedTypibookMcpTool("typibook/get_compiled_workspace", "writer")).toBe(true);
+    expect(isAllowedTypibookMcpTool("toolbox", "writer")).toBe(true);
+    expect(isAllowedTypibookMcpTool("mcp__typibook__get_compiled_workspace", "blind_reader")).toBe(
+      false,
+    );
+    expect(isAllowedTypibookMcpTool("mcp__typibook__get_blind_reading_passages", "blind_reader")).toBe(
+      true,
+    );
+    expect(isAllowedTypibookMcpTool("bash", "writer")).toBe(false);
+    expect(isAllowedTypibookMcpTool("read_file", "writer")).toBe(false);
+    expect(isAllowedTypibookMcpTool("shell", "checkpoint_linter")).toBe(false);
+
+    // 5. detectAcpHarnessStatus probes vendor-neutral presets and derives availableModels only from live configOptions
+    const statusEmpty = await detectAcpHarnessStatus();
+    expect(statusEmpty.discoveredAgents).toHaveLength(KNOWN_ACP_AGENT_PRESETS.length);
+    expect(typeof statusEmpty.acpAvailable).toBe("boolean");
+    expect(statusEmpty.availableModels).toEqual([]);
+    expect(statusEmpty.sandboxExecAvailable).toBe(probeSandboxExecAvailable());
+
+    const statusWithOptions = await detectAcpHarnessStatus(0, [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        currentValue: "model-alpha",
+        options: [
+          { value: "model-alpha", name: "Model Alpha" },
+          { value: "model-beta", name: "Model Beta" },
+        ],
+      },
+    ]);
+    expect(statusWithOptions.availableModels).toEqual(["model-alpha", "model-beta"]);
   });
 });
 

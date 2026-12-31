@@ -554,10 +554,14 @@ export type ContextTraceSnapshot = Static<typeof ContextTraceSnapshotSchema>;
 
 export const AgentRoleConfigSchema = Type.Object({
   agentId: Type.String(),
+  label: Type.Optional(Type.String()),
   command: Type.String(),
   args: Type.Array(Type.String()),
+  env: Type.Optional(Type.Record(Type.String(), Type.String())),
+  provider: Type.Optional(Type.String()),
   model: Type.Optional(Type.String()),
   effort: Type.Optional(Type.String()),
+  sessionConfig: Type.Optional(Type.Record(Type.String(), Type.String())),
   trust: Type.Union([Type.Literal("local"), Type.Literal("cloud")]),
 });
 export type AgentRoleConfig = Static<typeof AgentRoleConfigSchema>;
@@ -617,13 +621,41 @@ export const PseudonymEntrySchema = Type.Object({
 });
 export type PseudonymEntry = Static<typeof PseudonymEntrySchema>;
 
+export const AcpConfigOptionChoiceSchema = Type.Object({
+  value: Type.String(),
+  name: Type.String(),
+  description: Type.Optional(Type.String()),
+});
+export type AcpConfigOptionChoice = Static<typeof AcpConfigOptionChoiceSchema>;
+
+export const AcpSessionConfigOptionSchema = Type.Object({
+  id: Type.String(),
+  name: Type.String(),
+  category: Type.Optional(Type.String()),
+  currentValue: Type.Optional(Type.String()),
+  options: Type.Array(AcpConfigOptionChoiceSchema),
+});
+export type AcpSessionConfigOption = Static<typeof AcpSessionConfigOptionSchema>;
+
+export const DiscoveredAcpAgentSchema = Type.Object({
+  id: Type.String(),
+  name: Type.String(),
+  command: Type.String(),
+  defaultArgs: Type.Array(Type.String()),
+  resolvedPath: Type.Optional(Type.String()),
+  version: Type.Optional(Type.String()),
+  available: Type.Boolean(),
+});
+export type DiscoveredAcpAgent = Static<typeof DiscoveredAcpAgentSchema>;
+
 export const HarnessStatusSchema = Type.Object({
-  fxAvailable: Type.Boolean(),
-  fxPath: Type.Optional(Type.String()),
-  fxVersion: Type.Optional(Type.String()),
+  acpAvailable: Type.Boolean(),
+  defaultAgentId: Type.Optional(Type.String()),
+  discoveredAgents: Type.Array(DiscoveredAcpAgentSchema),
+  discoveredConfigOptions: Type.Array(AcpSessionConfigOptionSchema),
   sandboxExecAvailable: Type.Boolean(),
   activeProcesses: Type.Number(),
-  defaultRuntime: Type.Union([Type.Literal("fx"), Type.Literal("mock")]),
+  defaultRuntime: Type.Union([Type.Literal("acp"), Type.Literal("mock")]),
   availableModels: Type.Array(Type.String()),
 });
 export type HarnessStatus = Static<typeof HarnessStatusSchema>;

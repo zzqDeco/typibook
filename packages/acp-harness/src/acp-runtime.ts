@@ -2,10 +2,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type {
+  AcpSessionConfigOption,
   AcpWireFrame,
   AgentRoleConfig,
   AgentRuntimePort,
   AgentStreamEvent,
+  DiscoveredAcpAgent,
   HarnessStatus,
   MediatedTaskKind,
   MediatedTaskRequest,
@@ -17,14 +19,63 @@ import {
   probeSandboxExecAvailable,
   type SandboxJailHandle,
 } from "./sandbox-jail";
-import { SessionMcpServer } from "./session-mcp-server";
+import { getToolsForTaskKind, SessionMcpServer } from "./session-mcp-server";
 
-export const AVAILABLE_FX_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-4-carbon",
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
+export interface AcpAgentPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly command: string;
+  readonly defaultArgs: readonly string[];
+}
+
+/**
+ * Vendor-neutral registry of well-known stdio ACP-compatible CLI agents probed locally.
+ * Any custom `{ command, args, env }` ACP binary also works directly without being listed here.
+ */
+export const KNOWN_ACP_AGENT_PRESETS: readonly AcpAgentPreset[] = [
+  {
+    id: "claude-code-acp",
+    name: "Claude Code ACP",
+    command: "claude-code-acp",
+    defaultArgs: [],
+  },
+  {
+    id: "codex",
+    name: "Codex ACP",
+    command: "codex",
+    defaultArgs: ["acp"],
+  },
+  {
+    id: "opencode",
+    name: "OpenCode ACP",
+    command: "opencode",
+    defaultArgs: ["acp"],
+  },
+  {
+    id: "goose",
+    name: "Goose ACP",
+    command: "goose",
+    defaultArgs: ["acp"],
+  },
+  {
+    id: "fx",
+    name: "fx ACP",
+    command: "fx",
+    defaultArgs: ["acp", "--permission-mode", "ask"],
+  },
 ] as const;
+
+function readHarnessVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dir, "../package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return parsed.version ?? "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+}
+
+const HARNESS_VERSION = readHarnessVersion();
 
 export interface AcpRuntimeOptions {
   idleTimeoutMs?: number;
@@ -51,6 +102,7 @@ interface PendingRpc {
 }
 
 interface ActiveRunHooks {
+  taskKind: MediatedTaskKind;
   acpFrames: AcpWireFrame[];
   blockedNativeTools: string[];
   onEvent?: (event: AgentStreamEvent) => void;
@@ -60,44 +112,54 @@ interface ActiveRunHooks {
 
 let globalActiveProcessCount = 0;
 
-function resolveFxBinaryPath(): string | undefined {
-  const fromPath = Bun.which("fx");
+function resolveBinaryPath(command: string): string | undefined {
+  if (!command) return undefined;
+  if (command.includes("/") || command.includes("\\")) {
+    try {
+      fs.accessSync(command, fs.constants.X_OK);
+      return command;
+    } catch {
+      return undefined;
+    }
+  }
+  const fromPath = Bun.which(command);
   if (fromPath) {
     return fromPath;
   }
-  const localBinFx = path.join(os.homedir(), ".local", "bin", "fx");
+  const localBin = path.join(os.homedir(), ".local", "bin", command);
   try {
-    fs.accessSync(localBinFx, fs.constants.X_OK);
-    return localBinFx;
+    fs.accessSync(localBin, fs.constants.X_OK);
+    return localBin;
   } catch {
     return undefined;
   }
 }
 
 function isFxCommand(command: string): boolean {
-  const base = path.basename(command);
-  return base === "fx";
+  return path.basename(command) === "fx";
 }
 
-function normalizeFxSpawnSpec(roleConfig: AgentRoleConfig): {
+function normalizeAcpSpawnSpec(roleConfig: AgentRoleConfig): {
   command: string;
   args: string[];
+  env?: Record<string, string>;
 } {
-  if (!isFxCommand(roleConfig.command)) {
+  const resolvedCommand = resolveBinaryPath(roleConfig.command) ?? roleConfig.command;
+
+  if (!isFxCommand(resolvedCommand)) {
     return {
-      command: roleConfig.command,
+      command: resolvedCommand,
       args: [...roleConfig.args],
+      ...(roleConfig.env ? { env: { ...roleConfig.env } } : {}),
     };
   }
 
-  const command =
-    roleConfig.command === "fx"
-      ? (resolveFxBinaryPath() ?? "fx")
-      : roleConfig.command;
-
+  // Safety normalization specifically when spawning `fx`: always enforce `acp --permission-mode ask`
+  // so `fx` can never silently execute in full-access/yolo mode inside Typibook.
   const args: string[] = [];
   let hasAcp = false;
   let hasPermissionMode = false;
+  let hasProvider = false;
   let hasModel = false;
   let hasEffort = false;
 
@@ -111,7 +173,6 @@ function normalizeFxSpawnSpec(roleConfig: AgentRoleConfig): {
     if (arg === "--permission-mode") {
       hasPermissionMode = true;
       args.push("--permission-mode", "ask");
-      // Skip caller-provided mode value so we ALWAYS enforce `ask`.
       if (i + 1 < roleConfig.args.length && !roleConfig.args[i + 1].startsWith("-")) {
         i += 1;
       }
@@ -121,6 +182,22 @@ function normalizeFxSpawnSpec(roleConfig: AgentRoleConfig): {
       hasPermissionMode = true;
       args.push("--permission-mode", "ask");
       continue;
+    }
+    if (arg === "--provider") {
+      hasProvider = true;
+      if (roleConfig.provider) {
+        args.push("--provider", roleConfig.provider);
+        if (i + 1 < roleConfig.args.length && !roleConfig.args[i + 1].startsWith("-")) {
+          i += 1;
+        }
+        continue;
+      }
+    } else if (arg.startsWith("--provider=")) {
+      hasProvider = true;
+      if (roleConfig.provider) {
+        args.push("--provider", roleConfig.provider);
+        continue;
+      }
     }
     if (arg === "--model") {
       hasModel = true;
@@ -163,6 +240,9 @@ function normalizeFxSpawnSpec(roleConfig: AgentRoleConfig): {
   if (!hasPermissionMode) {
     args.push("--permission-mode", "ask");
   }
+  if (roleConfig.provider && !hasProvider) {
+    args.push("--provider", roleConfig.provider);
+  }
   if (roleConfig.model && !hasModel) {
     args.push("--model", roleConfig.model);
   }
@@ -170,89 +250,138 @@ function normalizeFxSpawnSpec(roleConfig: AgentRoleConfig): {
     args.push("--effort", roleConfig.effort);
   }
 
-  return { command, args };
+  return {
+    command: resolvedCommand,
+    args,
+    ...(roleConfig.env ? { env: { ...roleConfig.env } } : {}),
+  };
+}
+
+function findFirstInstalledPreset(): AcpAgentPreset | undefined {
+  for (const preset of KNOWN_ACP_AGENT_PRESETS) {
+    if (resolveBinaryPath(preset.command)) {
+      return preset;
+    }
+  }
+  return undefined;
 }
 
 /**
- * Helper preset creating an `AgentRoleConfig` targeting `fx acp` with
- * mandatory `--permission-mode ask`.
+ * Vendor-neutral helper creating an `AgentRoleConfig` for any stdio ACP-compliant CLI agent.
+ * Never hardcodes any model vendor; when `command` is omitted, picks the first locally detected ACP CLI.
  */
-export function createFxRoleConfig(
+export function createAcpRoleConfig(
   overrides: Partial<AgentRoleConfig> = {},
 ): AgentRoleConfig {
-  const model = overrides.model;
-  const effort = overrides.effort;
-  const baseArgs = overrides.args
-    ? [...overrides.args]
-    : [
-        "acp",
-        "--permission-mode",
-        "ask",
-        ...(model ? ["--model", model] : []),
-        ...(effort ? ["--effort", effort] : []),
-      ];
+  const detected = !overrides.command ? findFirstInstalledPreset() : undefined;
+  const rawCommand = overrides.command ?? detected?.command ?? "acp-agent";
+  const matchedPreset = KNOWN_ACP_AGENT_PRESETS.find(
+    (p) => p.command === rawCommand || p.id === rawCommand,
+  );
+  const rawArgs =
+    overrides.args ??
+    (matchedPreset ? [...matchedPreset.defaultArgs] : detected ? [...detected.defaultArgs] : ["acp"]);
 
-  const normalized = normalizeFxSpawnSpec({
-    agentId: overrides.agentId ?? "fx-agent",
-    command: overrides.command ?? resolveFxBinaryPath() ?? "fx",
-    args: baseArgs,
-    model,
-    effort,
+  const normalized = normalizeAcpSpawnSpec({
+    agentId: overrides.agentId ?? (matchedPreset?.id ? `${matchedPreset.id}-agent` : "acp-agent"),
+    label: overrides.label,
+    command: rawCommand,
+    args: rawArgs,
+    env: overrides.env,
+    provider: overrides.provider,
+    model: overrides.model,
+    effort: overrides.effort,
+    sessionConfig: overrides.sessionConfig,
     trust: overrides.trust ?? "cloud",
   });
 
   return {
-    agentId: overrides.agentId ?? "fx-agent",
-    command: normalized.command,
+    agentId: overrides.agentId ?? (matchedPreset?.id ? `${matchedPreset.id}-agent` : "acp-agent"),
+    ...(overrides.label ? { label: overrides.label } : {}),
+    command: overrides.command ?? rawCommand,
     args: normalized.args,
-    model,
-    effort,
+    ...(overrides.env ? { env: { ...overrides.env } } : {}),
+    ...(overrides.provider ? { provider: overrides.provider } : {}),
+    ...(overrides.model ? { model: overrides.model } : {}),
+    ...(overrides.effort ? { effort: overrides.effort } : {}),
+    ...(overrides.sessionConfig ? { sessionConfig: { ...overrides.sessionConfig } } : {}),
     trust: overrides.trust ?? "cloud",
   };
 }
 
+async function probeBinaryVersion(binaryPath: string): Promise<string | undefined> {
+  try {
+    const proc = Bun.spawn([binaryPath, "--version"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stdoutText, stderrText] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (exitCode !== 0) return undefined;
+    const raw = (stdoutText || stderrText).trim();
+    return raw.length > 0 ? raw.split(/\r?\n/)[0].trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * Detects local `fx` CLI and macOS `sandbox-exec` availability for
- * engine health checks and UI harness status indicators.
+ * Probes locally installed stdio ACP-compatible CLIs and OS sandbox availability.
+ * Model options are populated strictly from live ACP `session/new` `configOptions`
+ * (zero hardcoded vendor model lists).
  */
-export async function detectFxHarnessStatus(
+export async function detectAcpHarnessStatus(
   activeProcessesOverride?: number,
+  cachedConfigOptions: AcpSessionConfigOption[] = [],
 ): Promise<HarnessStatus> {
-  const fxPath = resolveFxBinaryPath();
   const sandboxExecAvailable = probeSandboxExecAvailable();
+  const discoveredAgents: DiscoveredAcpAgent[] = [];
 
-  let fxAvailable = false;
-  let fxVersion: string | undefined;
-
-  if (fxPath) {
-    try {
-      const proc = Bun.spawn([fxPath, "--version"], {
-        stdout: "pipe",
-        stderr: "pipe",
+  for (const preset of KNOWN_ACP_AGENT_PRESETS) {
+    const resolvedPath = resolveBinaryPath(preset.command);
+    if (resolvedPath) {
+      const version = await probeBinaryVersion(resolvedPath);
+      discoveredAgents.push({
+        id: preset.id,
+        name: preset.name,
+        command: preset.command,
+        defaultArgs: [...preset.defaultArgs],
+        resolvedPath,
+        ...(version ? { version } : {}),
+        available: true,
       });
-      const [exitCode, stdoutText, stderrText] = await Promise.all([
-        proc.exited,
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-      ]);
-      if (exitCode === 0) {
-        fxAvailable = true;
-        const raw = (stdoutText || stderrText).trim();
-        fxVersion = raw.length > 0 ? raw.split(/\r?\n/)[0].trim() : undefined;
-      }
-    } catch {
-      fxAvailable = false;
+    } else {
+      discoveredAgents.push({
+        id: preset.id,
+        name: preset.name,
+        command: preset.command,
+        defaultArgs: [...preset.defaultArgs],
+        available: false,
+      });
     }
   }
 
+  const firstAvailable = discoveredAgents.find((a) => a.available);
+  const acpAvailable = Boolean(firstAvailable);
+  const modelOption = cachedConfigOptions.find(
+    (opt) => opt.id === "model" || opt.category === "model",
+  );
+  const availableModels = modelOption
+    ? modelOption.options.map((choice) => choice.value)
+    : [];
+
   return {
-    fxAvailable,
-    fxPath,
-    fxVersion,
+    acpAvailable,
+    ...(firstAvailable ? { defaultAgentId: firstAvailable.id } : {}),
+    discoveredAgents,
+    discoveredConfigOptions: cachedConfigOptions,
     sandboxExecAvailable,
     activeProcesses: activeProcessesOverride ?? globalActiveProcessCount,
-    defaultRuntime: fxAvailable ? "fx" : "mock",
-    availableModels: [...AVAILABLE_FX_MODELS],
+    defaultRuntime: acpAvailable ? "acp" : "mock",
+    availableModels,
   };
 }
 
@@ -267,8 +396,69 @@ function getRequiredSubmitTool(taskKind: MediatedTaskKind): string {
   }
 }
 
-function isAllowedPermissionTool(toolName: string): boolean {
-  return toolName.startsWith("mcp_typibook_") || toolName === "toolbox";
+/**
+ * Cross-client Zero-Trust ACP PermissionGuard matcher.
+ * Supports MCP tool naming conventions across diverse ACP agents:
+ * - `mcp_typibook_<tool>` (fx)
+ * - `mcp__typibook__<tool>` (Claude Code / MCP SDK)
+ * - `typibook/<tool>`, `typibook.<tool>`, `typibook:<tool>`, `typibook-<tool>`
+ * - exact `<tool>` when matching a role-permitted Typibook MCP tool
+ * while blocking 100% of native fs/shell tools and tools outside the role's whitelist.
+ */
+export function isAllowedTypibookMcpTool(
+  rawToolName: string,
+  taskKind: MediatedTaskKind,
+): boolean {
+  const trimmed = rawToolName.trim();
+  if (!trimmed) return false;
+  if (trimmed === "toolbox") return true;
+
+  const allowedNames = new Set(getToolsForTaskKind(taskKind).map((t) => t.name));
+
+  const prefixes = [
+    "mcp_typibook_",
+    "mcp__typibook__",
+    "typibook/",
+    "typibook.",
+    "typibook:",
+    "typibook-",
+  ];
+
+  for (const prefix of prefixes) {
+    if (trimmed.startsWith(prefix)) {
+      const bare = trimmed.slice(prefix.length);
+      return allowedNames.has(bare);
+    }
+  }
+
+  return allowedNames.has(trimmed);
+}
+
+function parseSessionConfigOptions(raw: unknown): AcpSessionConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: AcpSessionConfigOption[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.id !== "string" || !rec.id.trim()) continue;
+    const optionsRaw = Array.isArray(rec.options) ? rec.options : [];
+    const options = optionsRaw
+      .filter((o): o is Record<string, unknown> => Boolean(o && typeof o === "object"))
+      .filter((o) => typeof o.value === "string")
+      .map((o) => ({
+        value: String(o.value),
+        name: typeof o.name === "string" && o.name.trim() ? o.name : String(o.value),
+        ...(typeof o.description === "string" ? { description: o.description } : {}),
+      }));
+    parsed.push({
+      id: rec.id,
+      name: typeof rec.name === "string" && rec.name.trim() ? rec.name : rec.id,
+      ...(typeof rec.category === "string" ? { category: rec.category } : {}),
+      ...(typeof rec.currentValue === "string" ? { currentValue: rec.currentValue } : {}),
+      options,
+    });
+  }
+  return parsed;
 }
 
 function extractTextFromUpdate(update: Record<string, unknown>): string {
@@ -357,6 +547,7 @@ class PooledAcpConnection {
     poolKey: string,
     command: string,
     args: string[],
+    envOverrides: Record<string, string> | undefined,
     physicalWorkspaceRoot: string | undefined,
     initializeTimeoutMs: number,
     initialRun: ActiveRunHooks,
@@ -375,7 +566,7 @@ class PooledAcpConnection {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
-        env: { ...process.env },
+        env: { ...process.env, ...(envOverrides ?? {}) },
       });
     } catch (err) {
       await procJail.cleanup();
@@ -394,7 +585,7 @@ class PooledAcpConnection {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: "typibook", version: "0.1.0" },
+          clientInfo: { name: "typibook", version: HARNESS_VERSION },
         },
         initializeTimeoutMs,
       );
@@ -671,7 +862,9 @@ class PooledAcpConnection {
       const rawTitle = typeof toolCall.title === "string" ? toolCall.title : "";
       const displayName = rawName || rawTitle || "unknown_tool";
 
-      const allowed = rawName.length > 0 && isAllowedPermissionTool(rawName);
+      const activeTaskKind = this.activeRun?.taskKind ?? "writer";
+      const allowed =
+        rawName.length > 0 && isAllowedTypibookMcpTool(rawName, activeTaskKind);
       const optionId = allowed ? "allow_once" : "reject_once";
 
       if (!allowed) {
@@ -799,10 +992,11 @@ class PooledAcpConnection {
 }
 
 /**
- * Production ACP Runtime Adapter executing mediated literary tasks over
- * newline-delimited JSON-RPC 2.0 (`fx acp`), backed by a localhost
- * `SessionMcpServer`, macOS `sandbox-exec` OS jail, warm process pooling,
- * Zero-Trust `PermissionGuard`, `StreamTap`, and single-turn Auto-Convergence Nudge.
+ * Vendor-neutral ACP Runtime Adapter executing mediated literary tasks over
+ * newline-delimited JSON-RPC 2.0 against any stdio ACP-compatible CLI agent,
+ * backed by a localhost `SessionMcpServer`, macOS `sandbox-exec` OS jail,
+ * warm process pooling, Zero-Trust role-scoped `PermissionGuard`, dynamic
+ * `configOptions` discovery, `StreamTap`, and single-turn Auto-Convergence Nudge.
  */
 export class AcpRuntimeAdapter implements AgentRuntimePort {
   readonly runtimeId = "acp";
@@ -810,6 +1004,7 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
   private readonly mcpServer = new SessionMcpServer();
   private readonly pool = new Set<PooledAcpConnection>();
   private readonly options: Required<AcpRuntimeOptions>;
+  private discoveredConfigOptions: AcpSessionConfigOption[] = [];
   private disposed = false;
 
   constructor(options: AcpRuntimeOptions = {}) {
@@ -826,6 +1021,13 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
     return this.pool.size;
   }
 
+  getDiscoveredConfigOptions(): AcpSessionConfigOption[] {
+    return this.discoveredConfigOptions.map((opt) => ({
+      ...opt,
+      options: opt.options.map((c) => ({ ...c })),
+    }));
+  }
+
   async executeMediatedTask(
     request: MediatedTaskRequest,
   ): Promise<MediatedTaskResult> {
@@ -835,7 +1037,7 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
 
     await this.mcpServer.start();
 
-    const spawnSpec = normalizeFxSpawnSpec(request.roleConfig);
+    const spawnSpec = normalizeAcpSpawnSpec(request.roleConfig);
     const normalizedRoot = request.physicalWorkspaceRoot
       ? (() => {
           try {
@@ -845,7 +1047,12 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
           }
         })()
       : "";
-    const poolKey = JSON.stringify([spawnSpec.command, spawnSpec.args, normalizedRoot]);
+    const poolKey = JSON.stringify([
+      spawnSpec.command,
+      spawnSpec.args,
+      spawnSpec.env ?? null,
+      normalizedRoot,
+    ]);
 
     const taskJail = await createSandboxJail(
       request.runId,
@@ -862,6 +1069,7 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
     let submittedViaMcp = false;
 
     const runHooks: ActiveRunHooks = {
+      taskKind: request.taskKind,
       acpFrames,
       blockedNativeTools,
       onEvent: request.onEvent,
@@ -912,32 +1120,53 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
         poolKey,
         spawnSpec.command,
         spawnSpec.args,
+        spawnSpec.env,
         request.physicalWorkspaceRoot,
         runHooks,
       );
 
-      const newSessionResult = await conn.sendRequest(
-        "session/new",
+      const mcpServersPayload = [
         {
-          cwd: taskJail.cwd,
-          mcpServers: [
+          type: "http",
+          name: "typibook",
+          url: this.mcpServer.getEndpointUrl(sessionToken),
+          headers: [
             {
-              type: "http",
-              name: "typibook",
-              url: this.mcpServer.getEndpointUrl(sessionToken),
-              headers: [
-                {
-                  name: "Authorization",
-                  value: `Bearer ${sessionToken}`,
-                },
-              ],
+              name: "Authorization",
+              value: `Bearer ${sessionToken}`,
             },
           ],
-          // CRITICAL: `fx acp` requires `systemPrompt` as an array of content blocks.
-          systemPrompt: [{ type: "text", text: request.systemPrompt }],
         },
-        this.options.initializeTimeoutMs,
-      );
+      ];
+
+      let newSessionResult: Record<string, unknown>;
+      try {
+        newSessionResult = await conn.sendRequest(
+          "session/new",
+          {
+            cwd: taskJail.cwd,
+            mcpServers: mcpServersPayload,
+            systemPrompt: [{ type: "text", text: request.systemPrompt }],
+          },
+          this.options.initializeTimeoutMs,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("-32602") && /systemPrompt/i.test(msg)) {
+          // Dialect fallback for ACP servers expecting plain string `systemPrompt`
+          newSessionResult = await conn.sendRequest(
+            "session/new",
+            {
+              cwd: taskJail.cwd,
+              mcpServers: mcpServersPayload,
+              systemPrompt: request.systemPrompt,
+            },
+            this.options.initializeTimeoutMs,
+          );
+        } else {
+          throw err;
+        }
+      }
 
       sessionId =
         typeof newSessionResult.sessionId === "string"
@@ -945,6 +1174,32 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
           : null;
       if (!sessionId) {
         throw new Error("ACP session/new response did not include a valid sessionId.");
+      }
+
+      // Dynamically discover and cache advertised ACP configOptions (model/provider/effort)
+      const sessionConfigOptions = parseSessionConfigOptions(newSessionResult.configOptions);
+      if (sessionConfigOptions.length > 0) {
+        this.discoveredConfigOptions = sessionConfigOptions;
+        const desiredConfig: Record<string, string> = {
+          ...(request.roleConfig.sessionConfig ?? {}),
+          ...(request.roleConfig.provider ? { provider: request.roleConfig.provider } : {}),
+          ...(request.roleConfig.model ? { model: request.roleConfig.model } : {}),
+          ...(request.roleConfig.effort ? { effort: request.roleConfig.effort } : {}),
+        };
+        for (const [configId, value] of Object.entries(desiredConfig)) {
+          const advertised = sessionConfigOptions.find((o) => o.id === configId);
+          if (advertised && advertised.currentValue !== value) {
+            try {
+              await conn.sendRequest(
+                "session/set_config_option",
+                { sessionId, configId, value },
+                this.options.initializeTimeoutMs,
+              );
+            } catch {
+              // Ignore if the ACP agent does not support dynamic session/set_config_option
+            }
+          }
+        }
       }
 
       const firstPromptResult = await conn.sendRequest(
@@ -1058,6 +1313,7 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
     poolKey: string,
     command: string,
     args: string[],
+    envOverrides: Record<string, string> | undefined,
     physicalWorkspaceRoot: string | undefined,
     runHooks: ActiveRunHooks,
   ): Promise<PooledAcpConnection> {
@@ -1076,6 +1332,7 @@ export class AcpRuntimeAdapter implements AgentRuntimePort {
       poolKey,
       command,
       args,
+      envOverrides,
       physicalWorkspaceRoot,
       this.options.initializeTimeoutMs,
       runHooks,

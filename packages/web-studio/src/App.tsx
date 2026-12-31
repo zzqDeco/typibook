@@ -62,10 +62,13 @@ function parseRuntimeKey(key: string): RuntimeChoice {
   if (key === "mock") {
     return { runtimeOverride: "mock" };
   }
-  if (key.startsWith("fx:")) {
-    return { runtimeOverride: "fx", model: key.slice(3) };
+  if (key === "acp:default" || key === "acp") {
+    return { runtimeOverride: "acp" };
   }
-  return { runtimeOverride: "fx", model: "gemini-3.5-flash-lite" };
+  if (key.startsWith("acp:")) {
+    return { runtimeOverride: "acp", model: key.slice(4) };
+  }
+  return { runtimeOverride: "acp" };
 }
 
 export const App: React.FC = () => {
@@ -81,7 +84,7 @@ export const App: React.FC = () => {
   const [workspaceDetail, setWorkspaceDetail] =
     useState<WorkspaceDetailResponse | null>(null);
 
-  const [runtimeKey, setRuntimeKey] = useState<string>("fx:gemini-3.5-flash-lite");
+  const [runtimeKey, setRuntimeKey] = useState<string>("acp:default");
   const [jumpTraceId, setJumpTraceId] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [lastWatchEvent, setLastWatchEvent] = useState<WorkspaceWatchEvent | null>(null);
@@ -131,13 +134,10 @@ export const App: React.FC = () => {
       setApiError(null);
       setWorkspaces(wsList);
 
-      if (!h.harness.fxAvailable) {
+      if (!h.harness.acpAvailable) {
         setRuntimeKey("mock");
-      } else if (h.harness.availableModels.length > 0) {
-        const preferred = h.harness.availableModels.includes("gemini-3.5-flash-lite")
-          ? "gemini-3.5-flash-lite"
-          : h.harness.availableModels[0];
-        setRuntimeKey(`fx:${preferred}`);
+      } else {
+        setRuntimeKey("acp:default");
       }
 
       setActiveWorkspaceId((prev) => {
@@ -347,15 +347,12 @@ export const App: React.FC = () => {
   };
 
   const runtimeOptions = useMemo(() => {
-    const models = new Set<string>([
-      "gemini-3.5-flash-lite",
-      "gemini-4-carbon",
-      ...(health?.harness.availableModels ?? []),
-    ]);
-    const opts = Array.from(models).map((m) => ({
-      value: `fx:${m}`,
-      label: `fx · ${m}`,
-    }));
+    const opts: Array<{ value: string; label: string }> = [
+      { value: "acp:default", label: "ACP · 遵循角色默认配置" },
+    ];
+    for (const m of health?.harness.availableModels ?? []) {
+      opts.push({ value: `acp:${m}`, label: `ACP · ${m}` });
+    }
     opts.push({ value: "mock", label: "Mock 离线演示" });
     return opts;
   }, [health]);
@@ -417,8 +414,8 @@ export const App: React.FC = () => {
                     : "正在连接引擎…"
               }
               detail={
-                health?.harness.fxAvailable
-                  ? "fx ACP 就绪"
+                health?.harness.acpAvailable
+                  ? `ACP 就绪 (${health.harness.defaultAgentId ?? "custom"})`
                   : health
                     ? "Mock 演示"
                     : undefined
@@ -593,6 +590,7 @@ export const App: React.FC = () => {
             <HarnessTraceScene
               client={client}
               workspaceId={workspaceDetail.summary.id}
+              workspaceConfig={workspaceDetail.config}
               documents={workspaceDetail.documents}
               harnessStatus={health?.harness ?? null}
               initialTraceId={jumpTraceId}
