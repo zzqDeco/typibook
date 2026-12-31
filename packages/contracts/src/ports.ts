@@ -41,6 +41,7 @@ export interface WorkspaceStoragePort {
   listCanonFiles(): Promise<string[]>;
   readCanonFile(relativePath: string): Promise<string | null>;
   writeCanonFile(relativePath: string, content: string): Promise<void>;
+  deleteCanonFile?(relativePath: string): Promise<void>;
 
   readAssertionsLedger(): Promise<BiTemporalAssertion[]>;
   appendAssertionsLedger(items: BiTemporalAssertion[]): Promise<void>;

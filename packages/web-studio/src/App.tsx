@@ -488,7 +488,7 @@ export const App: React.FC = () => {
               },
               {
                 id: "ledger",
-                label: "事实账本与隐私保险箱",
+                label: "正典设定、账本与保险箱",
                 icon: <Scale size={14} />,
                 badge: summary?.activeDiagnostics ?? 0,
               },

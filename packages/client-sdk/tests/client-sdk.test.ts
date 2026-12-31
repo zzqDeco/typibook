@@ -365,4 +365,67 @@ describe("@typibook/client-sdk", () => {
       "GET http://127.0.0.1:4320/api/v1/workspaces/new-book/events",
     ]);
   });
+
+  test("supports getCanon, saveCanonDocs, upsertCanonEntity, and deleteCanonEntity", async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const sampleOverview = {
+      northStarMarkdown: "# 主旨\n克制写雨。",
+      styleMarkdown: "---\nstance: 克制\n---\n",
+      parsedStyle: {
+        stance: "克制",
+        tabooPhrases: ["空气仿佛静止"],
+        voiceAnchors: [],
+        rhythmGuidance: "短句",
+      },
+      entities: [
+        {
+          id: "shen-que",
+          relativePath: "entities/shen-que.md",
+          name: "沈阙",
+          kind: "character",
+          secretTier: "open",
+          aliases: [{ alias: "沈账房", fromTick: 1 }],
+          description: "账房先生",
+          bodyNotes: "主角",
+          rawMarkdown: "---\nid: shen-que\n---\n",
+        },
+      ],
+    };
+
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      return createJsonResponse(sampleOverview);
+    }) as typeof fetch;
+
+    const client = createTypibookClient({
+      baseUrl: "http://127.0.0.1:4320",
+      fetchImpl: mockFetch,
+    });
+
+    const canon = await client.getCanon("ws-1");
+    expect(canon.entities[0].id).toBe("shen-que");
+
+    await client.saveCanonDocs("ws-1", { northStarMarkdown: "# 新主旨" });
+    await client.upsertCanonEntity("ws-1", {
+      id: "lin-yan",
+      name: "林砚",
+      kind: "character",
+      secretTier: "open",
+      aliases: [{ alias: "林掌柜", fromTick: 1 }],
+      bodyNotes: "茶楼掌柜",
+    });
+    await client.deleteCanonEntity("ws-1", "lin-yan");
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon",
+      "PUT http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon",
+      "POST http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon/entities",
+      "DELETE http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon/entities/lin-yan",
+    ]);
+    expect((calls[1].body as { northStarMarkdown: string }).northStarMarkdown).toBe("# 新主旨");
+    expect((calls[2].body as { id: string }).id).toBe("lin-yan");
+  });
 });

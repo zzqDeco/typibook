@@ -10,6 +10,7 @@ import type {
   AsOfSnapshotResponse,
   BiTemporalAssertion,
   BlindReaderGuess,
+  CanonOverviewResponse,
   ChapterDigest,
   CompiledWorkspace,
   ContextTraceSnapshot,
@@ -34,10 +35,12 @@ import type {
   RunCheckpointResponse,
   RunWriterTaskRequest,
   RuntimeMode,
+  SaveCanonDocRequest,
   SaveDocumentRequest,
   ToggleSpanMetaRequest,
   TraceStorePort,
   UpdateWorkspaceSettingsRequest,
+  UpsertCanonEntityRequest,
   VaultPreviewResponse,
   ViewToken,
   WorkspaceConfig,
@@ -86,7 +89,9 @@ import { getGenrePack } from "./genre-packs";
 import {
   extractNorthStarText,
   parseCanonEntitiesFromFiles,
+  parseCanonEntityDetails,
   parseStyleSpecMarkdown,
+  serializeCanonEntityMarkdown,
 } from "./canon-parser";
 import { LocalFileStateCache, LocalFileTraceStore, LocalFsStorageAdapter } from "./storage-fs";
 import { InMemoryStateCache, InMemoryTraceStore } from "./storage-memory";
@@ -476,15 +481,16 @@ export class TypibookEngine {
     await storage.writeCanonFile(
       "style.md",
       [
-        `# ${name} · 文风锚点`,
+        "---",
+        "stance: 克制、准确、以动作与细节替代直白解释。",
+        "rhythm: 长短句交替，以动作与感官细节承载情绪，不代替读者总结意义。",
+        "taboo_phrases:",
+        "  - 空气仿佛静止",
+        "  - 一股暖流涌上心头",
+        "  - 不禁陷入了沉思",
+        "---",
         "",
-        "## Stance",
-        "克制、准确、以动作与细节替代直白解释。",
-        "",
-        "## Taboo",
-        "- 空气仿佛静止",
-        "- 一股暖流涌上心头",
-        "- 不禁陷入了沉思",
+        `# ${name} · 作者原声微锚句`,
         "",
       ].join("\n"),
     );
@@ -1235,6 +1241,80 @@ export class TypibookEngine {
     slot.diagnosticsByDoc.set(ownerDocId, updatedList);
     await this.persistSlotState(slot);
     return updatedList.find((d) => d.id === diagId) ?? { ...found, status: "intentional_ignored" };
+  }
+
+  async getCanonOverview(workspaceId: string): Promise<CanonOverviewResponse> {
+    const slot = this.getSlot(workspaceId);
+    const [northStar, style, canonPaths] = await Promise.all([
+      slot.storage.readCanonFile("north-star.md"),
+      slot.storage.readCanonFile("style.md"),
+      slot.storage.listCanonFiles(),
+    ]);
+
+    const entityFiles: Array<{ path: string; content: string }> = [];
+    for (const relPath of canonPaths) {
+      if (!relPath.startsWith("entities/") || !relPath.endsWith(".md")) continue;
+      const content = await slot.storage.readCanonFile(relPath);
+      if (content !== null) {
+        entityFiles.push({ path: relPath, content });
+      }
+    }
+
+    return {
+      northStarMarkdown: northStar ?? "",
+      styleMarkdown: style ?? "",
+      parsedStyle: parseStyleSpecMarkdown(style),
+      entities: parseCanonEntityDetails(workspaceId, entityFiles),
+    };
+  }
+
+  async saveCanonDocs(
+    workspaceId: string,
+    req: SaveCanonDocRequest,
+  ): Promise<CanonOverviewResponse> {
+    const slot = this.getSlot(workspaceId);
+    if (req.northStarMarkdown !== undefined) {
+      await slot.storage.writeCanonFile("north-star.md", req.northStarMarkdown);
+    }
+    if (req.styleMarkdown !== undefined) {
+      await slot.storage.writeCanonFile("style.md", req.styleMarkdown);
+    }
+    await this.persistSlotState(slot);
+    await this.rebuildWorkspaceIndex(workspaceId);
+    return this.getCanonOverview(workspaceId);
+  }
+
+  async upsertCanonEntity(
+    workspaceId: string,
+    req: UpsertCanonEntityRequest,
+  ): Promise<CanonOverviewResponse> {
+    const slot = this.getSlot(workspaceId);
+    const serialized = serializeCanonEntityMarkdown(req);
+    await slot.storage.writeCanonFile(serialized.relativePath, serialized.content);
+    await this.persistSlotState(slot);
+    await this.rebuildWorkspaceIndex(workspaceId);
+    return this.getCanonOverview(workspaceId);
+  }
+
+  async deleteCanonEntity(
+    workspaceId: string,
+    entityId: string,
+  ): Promise<CanonOverviewResponse> {
+    const slot = this.getSlot(workspaceId);
+    if (!slot.storage.deleteCanonFile) {
+      throw new Error("Current storage backend does not support deleting canon files.");
+    }
+    const overview = await this.getCanonOverview(workspaceId);
+    const matched = overview.entities.find(
+      (e) => e.id === entityId || e.relativePath === `entities/${entityId}.md`,
+    );
+    if (!matched) {
+      throw new Error(`Canon entity not found: ${entityId}`);
+    }
+    await slot.storage.deleteCanonFile(matched.relativePath);
+    await this.persistSlotState(slot);
+    await this.rebuildWorkspaceIndex(workspaceId);
+    return this.getCanonOverview(workspaceId);
   }
 
   async getLedgerOverview(workspaceId: string): Promise<LedgerOverviewResponse> {

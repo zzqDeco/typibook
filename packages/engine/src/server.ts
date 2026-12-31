@@ -13,9 +13,11 @@ import type {
   RunBlindReaderRequest,
   RunCheckpointRequest,
   RunWriterTaskRequest,
+  SaveCanonDocRequest,
   SaveDocumentRequest,
   ToggleSpanMetaRequest,
   UpdateWorkspaceSettingsRequest,
+  UpsertCanonEntityRequest,
   WorkspaceWatchEvent,
 } from "@typibook/contracts";
 import type { TypibookEngine } from "./engine";
@@ -340,6 +342,27 @@ export class TypibookHttpServer {
           const diagId = decodeURIComponent(diagIgnoreMatch[1]);
           const body = await this.readBody<IgnoreDiagnosticRequest>(req);
           return this.json(await this.engine.ignoreDiagnostic(wsId, diagId, body));
+        }
+
+        // Canon (north-star.md, style.md, entities/*.md)
+        if (method === "GET" && sub === "/canon") {
+          return this.json(await this.engine.getCanonOverview(wsId));
+        }
+
+        if (method === "PUT" && sub === "/canon") {
+          const body = await this.readBody<SaveCanonDocRequest>(req);
+          return this.json(await this.engine.saveCanonDocs(wsId, body));
+        }
+
+        if (method === "POST" && sub === "/canon/entities") {
+          const body = await this.readBody<UpsertCanonEntityRequest>(req);
+          return this.json(await this.engine.upsertCanonEntity(wsId, body));
+        }
+
+        const canonEntityMatch = sub.match(/^\/canon\/entities\/([^/]+)$/);
+        if (method === "DELETE" && canonEntityMatch) {
+          const entityId = decodeURIComponent(canonEntityMatch[1]);
+          return this.json(await this.engine.deleteCanonEntity(wsId, entityId));
         }
 
         // Ledger & Conflicts & Vault

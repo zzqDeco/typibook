@@ -4,7 +4,9 @@ import {
   BookMarked,
   Check,
   Database,
+  FileText,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Scale,
@@ -14,8 +16,12 @@ import {
 } from "lucide-react";
 import type { TypibookClient } from "@typibook/client-sdk";
 import type {
+  CanonEntityDoc,
+  CanonOverviewResponse,
   LedgerOverviewResponse,
   PseudonymEntry,
+  SecretTier,
+  SymbolKind,
   VaultPreviewResponse,
 } from "@typibook/contracts";
 import {
@@ -23,6 +29,7 @@ import {
   Button,
   Card,
   EmptyState,
+  Modal,
   Select,
   Tabs,
   type BadgeTone,
@@ -54,15 +61,78 @@ function formatValue(val: unknown): string {
   return JSON.stringify(val);
 }
 
+const KIND_LABEL: Record<SymbolKind, string> = {
+  character: "人物",
+  location: "地点",
+  item: "器物",
+  secret: "暗线/秘密",
+  motif: "意象",
+  person: "现实人物",
+  mood: "心绪",
+  concept: "概念",
+};
+
+const SECRET_TIER_META: Record<SecretTier, { label: string; tone: BadgeTone }> = {
+  open: { label: "公开 open", tone: "neutral" },
+  confidential: { label: "机密 confidential", tone: "gold" },
+  top_secret: { label: "绝密 top_secret", tone: "danger" },
+};
+
+function formatAliasesInput(aliases: Array<{ alias: string; fromTick: number }>): string {
+  return aliases.map((a) => (a.fromTick > 0 ? `${a.alias}:${a.fromTick}` : a.alias)).join(", ");
+}
+
+function parseAliasesInput(raw: string): Array<{ alias: string; fromTick: number }> {
+  return raw
+    .split(/[,，\n]+/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const colonIdx = Math.max(part.lastIndexOf(":"), part.lastIndexOf("："));
+      if (colonIdx > 0) {
+        const alias = part.slice(0, colonIdx).trim();
+        const tick = Number.parseInt(part.slice(colonIdx + 1).trim(), 10);
+        if (alias && !Number.isNaN(tick) && tick >= 0) {
+          return { alias, fromTick: tick };
+        }
+      }
+      return { alias: part, fromTick: 0 };
+    });
+}
+
 export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
   client,
   workspaceId,
   onNotify,
   onWorkspaceMutated,
 }) => {
-  const [activeTab, setActiveTab] = useState<"assertions" | "conflicts" | "vault">(
-    "assertions",
+  const [activeTab, setActiveTab] = useState<"canon" | "assertions" | "conflicts" | "vault">(
+    "canon",
   );
+  const [canon, setCanon] = useState<CanonOverviewResponse | null>(null);
+  const [northStarDraft, setNorthStarDraft] = useState("");
+  const [styleDraft, setStyleDraft] = useState("");
+  const [savingCanonDocs, setSavingCanonDocs] = useState(false);
+
+  // Entity modal editor state
+  const [entityModalOpen, setEntityModalOpen] = useState(false);
+  const [editingEntity, setEditingEntity] = useState<CanonEntityDoc | null>(null);
+  const [entityId, setEntityId] = useState("");
+  const [entityName, setEntityName] = useState("");
+  const [entityKind, setEntityKind] = useState<SymbolKind>("character");
+  const [entitySecretTier, setEntitySecretTier] = useState<SecretTier>("open");
+  const [entityAliasesText, setEntityAliasesText] = useState("");
+  const [entityDescription, setEntityDescription] = useState("");
+  const [entityMaskPresentation, setEntityMaskPresentation] = useState("");
+  const [entityTruth, setEntityTruth] = useState("");
+  const [entityReaderQuestion, setEntityReaderQuestion] = useState("");
+  const [entitySecretKeywordsText, setEntitySecretKeywordsText] = useState("");
+  const [entityOriginState, setEntityOriginState] = useState("");
+  const [entityHorizonTrend, setEntityHorizonTrend] = useState("");
+  const [entityBodyNotes, setEntityBodyNotes] = useState("");
+  const [savingEntity, setSavingEntity] = useState(false);
+  const [deletingEntityId, setDeletingEntityId] = useState<string | null>(null);
+
   const [ledger, setLedger] = useState<LedgerOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -94,7 +164,13 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
     }
     setLoading(true);
     try {
-      const data = await client.getLedger(workspaceId);
+      const [canonData, data] = await Promise.all([
+        client.getCanon(workspaceId),
+        client.getLedger(workspaceId),
+      ]);
+      setCanon(canonData);
+      setNorthStarDraft(canonData.northStarMarkdown);
+      setStyleDraft(canonData.styleMarkdown);
       setLedger(data);
       setVaultDraft(data.vault ?? []);
       if (data.vault.length > 0 && !previewInput) {
@@ -107,7 +183,7 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
     } catch (err) {
       onNotify(
         "error",
-        `加载事实账本与保险箱失败：${err instanceof Error ? err.message : String(err)}`,
+        `加载正典设定与事实账本失败：${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       setLoading(false);
@@ -119,6 +195,115 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
     setLastRebuildInfo(null);
     void loadLedger();
   }, [workspaceId, loadLedger]);
+
+  const openNewEntityModal = () => {
+    setEditingEntity(null);
+    setEntityId("");
+    setEntityName("");
+    setEntityKind("character");
+    setEntitySecretTier("open");
+    setEntityAliasesText("");
+    setEntityDescription("");
+    setEntityMaskPresentation("");
+    setEntityTruth("");
+    setEntityReaderQuestion("");
+    setEntitySecretKeywordsText("");
+    setEntityOriginState("");
+    setEntityHorizonTrend("");
+    setEntityBodyNotes("");
+    setEntityModalOpen(true);
+  };
+
+  const openEditEntityModal = (entity: CanonEntityDoc) => {
+    setEditingEntity(entity);
+    setEntityId(entity.id);
+    setEntityName(entity.name);
+    setEntityKind(entity.kind);
+    setEntitySecretTier(entity.secretTier);
+    setEntityAliasesText(formatAliasesInput(entity.aliases));
+    setEntityDescription(entity.description ?? "");
+    setEntityMaskPresentation(entity.maskPresentation ?? "");
+    setEntityTruth(entity.truth ?? "");
+    setEntityReaderQuestion(entity.readerQuestion ?? "");
+    setEntitySecretKeywordsText((entity.secretKeywords ?? []).join(", "));
+    setEntityOriginState(entity.originState ?? "");
+    setEntityHorizonTrend(entity.horizonTrend ?? "");
+    setEntityBodyNotes(entity.bodyNotes ?? "");
+    setEntityModalOpen(true);
+  };
+
+  const handleSaveCanonDocs = async () => {
+    setSavingCanonDocs(true);
+    try {
+      const updated = await client.saveCanonDocs(workspaceId, {
+        northStarMarkdown: northStarDraft,
+        styleMarkdown: styleDraft,
+      });
+      setCanon(updated);
+      setNorthStarDraft(updated.northStarMarkdown);
+      setStyleDraft(updated.styleMarkdown);
+      await onWorkspaceMutated();
+      onNotify("success", "已落盘 canon/north-star.md 与 canon/style.md，并刷新静态禁忌词体检。");
+    } catch (err) {
+      onNotify("error", `保存正典主旨与文风失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingCanonDocs(false);
+    }
+  };
+
+  const handleSubmitEntityModal = async () => {
+    if (!entityId.trim() || !entityName.trim()) {
+      return;
+    }
+    setSavingEntity(true);
+    try {
+      const keywords = entitySecretKeywordsText
+        .split(/[,，\n]+/)
+        .map((k) => k.trim())
+        .filter(Boolean);
+      const updated = await client.upsertCanonEntity(workspaceId, {
+        id: entityId.trim(),
+        name: entityName.trim(),
+        kind: entityKind,
+        secretTier: entitySecretTier,
+        aliases: parseAliasesInput(entityAliasesText),
+        description: entityDescription.trim() || undefined,
+        maskPresentation: entityMaskPresentation.trim() || undefined,
+        truth: entityTruth.trim() || undefined,
+        readerQuestion: entityReaderQuestion.trim() || undefined,
+        secretKeywords: keywords.length > 0 ? keywords : undefined,
+        originState: entityOriginState.trim() || undefined,
+        horizonTrend: entityHorizonTrend.trim() || undefined,
+        attributes: editingEntity?.attributes,
+        knowing: editingEntity?.knowing,
+        bodyNotes: entityBodyNotes,
+      });
+      setCanon(updated);
+      setEntityModalOpen(false);
+      await loadLedger();
+      await onWorkspaceMutated();
+      onNotify("success", `已写入纯文本设定卡 canon/entities/${entityId.trim()}.md 并同步索引。`);
+    } catch (err) {
+      onNotify("error", `保存实体设定卡失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSavingEntity(false);
+    }
+  };
+
+  const handleDeleteEntity = async (entity: CanonEntityDoc) => {
+    setDeletingEntityId(entity.id);
+    try {
+      const updated = await client.deleteCanonEntity(workspaceId, entity.id);
+      setCanon(updated);
+      await loadLedger();
+      await onWorkspaceMutated();
+      onNotify("success", `已删除设定卡 ${entity.relativePath} 并清理派生索引符号。`);
+    } catch (err) {
+      onNotify("error", `删除实体设定卡失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDeletingEntityId(null);
+    }
+  };
 
   const filteredAssertions = useMemo(() => {
     const items = ledger?.assertions ?? [];
@@ -257,6 +442,12 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
           onChange={setActiveTab}
           items={[
             {
+              id: "canon",
+              label: "正典设定集 (canon/)",
+              icon: <FileText size={14} />,
+              badge: canon?.entities.length ?? 0,
+            },
+            {
               id: "assertions",
               label: "双时态事实账本",
               icon: <BookMarked size={14} />,
@@ -283,9 +474,221 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
           loading={loading}
           onClick={() => void loadLedger()}
         >
-          刷新账本
+          刷新真源
         </Button>
       </div>
+
+      {/* Tab 0: Pure-Text Canon Markdown & Entity Studio Editor */}
+      {activeTab === "canon" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <Card
+            title="全书北极星主旨与文风契约 (canon/north-star.md · canon/style.md)"
+            subtitle="直接落盘为纯文本 Markdown + YAML Frontmatter，保存后立即重算派生索引与静态禁忌词体检"
+            actions={
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Check size={13} />}
+                loading={savingCanonDocs}
+                onClick={() => void handleSaveCanonDocs()}
+              >
+                保存正典主旨与文风
+              </Button>
+            }
+          >
+            <div className="studio-grid-2">
+              <div className="studio-form-field">
+                <label className="studio-form-label">
+                  北极星主旨 (canon/north-star.md)
+                </label>
+                <textarea
+                  className="tb-textarea"
+                  rows={10}
+                  style={{ fontFamily: "var(--tb-font-serif)", lineHeight: 1.7 }}
+                  value={northStarDraft}
+                  onChange={(e) => setNorthStarDraft(e.target.value)}
+                  placeholder="写下整本书的母题、核心戏剧冲突或气质锚点…"
+                />
+              </div>
+
+              <div className="studio-form-field">
+                <label className="studio-form-label">
+                  文风锚点与禁用套话 (canon/style.md)
+                </label>
+                <textarea
+                  className="tb-textarea"
+                  rows={10}
+                  style={{ fontFamily: "var(--tb-font-mono)", fontSize: 12.5, lineHeight: 1.6 }}
+                  value={styleDraft}
+                  onChange={(e) => setStyleDraft(e.target.value)}
+                  placeholder="---\nstance: 克制准确\nrhythm: 长短句交替\ntaboo_phrases:\n  - 空气仿佛静止\n---"
+                />
+                {canon?.parsedStyle.tabooPhrases.length ? (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
+                      当前生效禁忌词：
+                    </span>
+                    {canon.parsedStyle.tabooPhrases.map((phrase) => (
+                      <Badge key={phrase} tone="danger" size="sm">
+                        {phrase}
+                      </Badge>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          </Card>
+
+          <Card
+            title={`正典实体设定卡 (canon/entities/*.md · 共 ${canon?.entities.length ?? 0} 张)`}
+            subtitle="人物、地点、器物与暗线秘密均以独立 Markdown 文件存放；支持按章生效的别名表、伪装表象与绝密真相"
+            actions={
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Plus size={13} />}
+                onClick={openNewEntityModal}
+              >
+                新建实体设定卡
+              </Button>
+            }
+          >
+            {(canon?.entities.length ?? 0) === 0 ? (
+              <EmptyState
+                icon={<FileText size={18} />}
+                title="尚未创建实体设定卡"
+                description="点击右上角「新建实体设定卡」，在 canon/entities/ 下生成纯文本人物、地点或暗线设定卡。"
+              />
+            ) : (
+              <div className="studio-grid-2">
+                {(canon?.entities ?? []).map((entity) => {
+                  const tierMeta = SECRET_TIER_META[entity.secretTier] ?? SECRET_TIER_META.open;
+                  return (
+                    <div
+                      key={entity.id}
+                      style={{
+                        padding: 14,
+                        borderRadius: "var(--tb-radius-md)",
+                        border: "1px solid var(--tb-border)",
+                        background: "var(--tb-bg-elevated)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "flex-start",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 15, color: "var(--tb-ink-primary)" }}>
+                              {entity.name}
+                            </strong>
+                            <code
+                              style={{
+                                fontFamily: "var(--tb-font-mono)",
+                                fontSize: 11.5,
+                                color: "var(--tb-ink-muted)",
+                              }}
+                            >
+                              {entity.id}
+                            </code>
+                            <Badge tone="neutral" size="sm">
+                              {KIND_LABEL[entity.kind] ?? entity.kind}
+                            </Badge>
+                            <Badge tone={tierMeta.tone} size="sm">
+                              {tierMeta.label}
+                            </Badge>
+                          </div>
+                          {entity.aliases.length > 0 ? (
+                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                              {entity.aliases.map((al) => (
+                                <Badge key={`${al.alias}-${al.fromTick}`} tone="gold" size="sm">
+                                  别名：{al.alias}
+                                  {al.fromTick > 0 ? ` (T${al.fromTick}+)` : ""}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            icon={<Pencil size={13} />}
+                            onClick={() => openEditEntityModal(entity)}
+                          >
+                            编辑
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            icon={<Trash2 size={13} />}
+                            loading={deletingEntityId === entity.id}
+                            onClick={() => void handleDeleteEntity(entity)}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      </div>
+
+                      {entity.description ? (
+                        <div style={{ fontSize: 13, color: "var(--tb-ink-secondary)", lineHeight: 1.55 }}>
+                          {entity.description}
+                        </div>
+                      ) : null}
+
+                      {entity.maskPresentation ? (
+                        <div
+                          style={{
+                            fontSize: 12,
+                            padding: "6px 8px",
+                            borderRadius: "var(--tb-radius-sm)",
+                            background: "var(--tb-bg-subtle)",
+                            color: "var(--tb-ink-secondary)",
+                          }}
+                        >
+                          <strong>外在表象：</strong>
+                          {entity.maskPresentation}
+                        </div>
+                      ) : null}
+
+                      {entity.truth ? (
+                        <div
+                          style={{
+                            fontSize: 12,
+                            padding: "6px 8px",
+                            borderRadius: "var(--tb-radius-sm)",
+                            background: "var(--tb-gold-soft)",
+                            border: "1px solid var(--tb-gold)",
+                            color: "var(--tb-ink-primary)",
+                          }}
+                        >
+                          <strong>暗线真相：</strong>
+                          {entity.truth}
+                        </div>
+                      ) : null}
+
+                      {entity.originState || entity.horizonTrend ? (
+                        <div style={{ fontSize: 12, color: "var(--tb-ink-muted)", display: "flex", flexDirection: "column", gap: 2 }}>
+                          {entity.originState ? <div>起点状态：{entity.originState}</div> : null}
+                          {entity.horizonTrend ? <div>远景走向：{entity.horizonTrend}</div> : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        </div>
+      ) : null}
 
       {/* Tab 1: Bi-Temporal Assertions Ledger */}
       {activeTab === "assertions" ? (
@@ -823,6 +1226,186 @@ export const LedgerVaultScene: React.FC<LedgerVaultSceneProps> = ({
           </Card>
         </div>
       ) : null}
+
+      {/* Canon Entity Create / Edit Modal */}
+      <Modal
+        open={entityModalOpen}
+        onClose={() => setEntityModalOpen(false)}
+        title={editingEntity ? `编辑正典设定卡：${editingEntity.name}` : "新建正典实体设定卡"}
+        subtitle="保存后直接写入 canon/entities/<id>.md 纯文本文件，并自动刷新双时态索引与别称检索"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setEntityModalOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              loading={savingEntity}
+              disabled={!entityId.trim() || !entityName.trim()}
+              onClick={() => void handleSubmitEntityModal()}
+            >
+              保存设定卡
+            </Button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="studio-grid-2">
+            <div className="studio-form-field">
+              <label className="studio-form-label">实体 ID（文件名 slug）*</label>
+              <input
+                className="tb-input"
+                value={entityId}
+                disabled={Boolean(editingEntity)}
+                onChange={(e) => setEntityId(e.target.value)}
+                placeholder="例如：shen-que 或 blue-lantern"
+              />
+            </div>
+            <div className="studio-form-field">
+              <label className="studio-form-label">正式名称 *</label>
+              <input
+                className="tb-input"
+                value={entityName}
+                onChange={(e) => setEntityName(e.target.value)}
+                placeholder="例如：沈阙"
+              />
+            </div>
+          </div>
+
+          <div className="studio-grid-2">
+            <div className="studio-form-field">
+              <label className="studio-form-label">实体类型</label>
+              <Select
+                ariaLabel="实体类型"
+                value={entityKind}
+                onChange={(v) => setEntityKind(v as SymbolKind)}
+                options={[
+                  { value: "character", label: "人物 · character" },
+                  { value: "location", label: "地点 · location" },
+                  { value: "item", label: "器物 · item" },
+                  { value: "secret", label: "暗线秘密 · secret" },
+                  { value: "motif", label: "意象 · motif" },
+                  { value: "person", label: "现实人物 · person" },
+                  { value: "mood", label: "心绪 · mood" },
+                  { value: "concept", label: "概念 · concept" },
+                ]}
+              />
+            </div>
+            <div className="studio-form-field">
+              <label className="studio-form-label">涉密等级 (secret_tier)</label>
+              <Select
+                ariaLabel="涉密等级"
+                value={entitySecretTier}
+                onChange={(v) => setEntitySecretTier(v as SecretTier)}
+                options={[
+                  { value: "open", label: "公开 · open" },
+                  { value: "confidential", label: "机密 · confidential" },
+                  { value: "top_secret", label: "绝密 · top_secret" },
+                ]}
+              />
+            </div>
+          </div>
+
+          <div className="studio-form-field">
+            <label className="studio-form-label">
+              别称与生效章次（逗号分隔，支持 `别名:起始章` 格式）
+            </label>
+            <input
+              className="tb-input"
+              value={entityAliasesText}
+              onChange={(e) => setEntityAliasesText(e.target.value)}
+              placeholder="例如：沈账房:1, 沈先生:5"
+            />
+          </div>
+
+          <div className="studio-form-field">
+            <label className="studio-form-label">简述 (description)</label>
+            <input
+              className="tb-input"
+              value={entityDescription}
+              onChange={(e) => setEntityDescription(e.target.value)}
+              placeholder="一句话概括该实体的定位与核心特征…"
+            />
+          </div>
+
+          <div className="studio-grid-2">
+            <div className="studio-form-field">
+              <label className="studio-form-label">起点状态 (origin_state)</label>
+              <input
+                className="tb-input"
+                value={entityOriginState}
+                onChange={(e) => setEntityOriginState(e.target.value)}
+                placeholder="开篇初始状态…"
+              />
+            </div>
+            <div className="studio-form-field">
+              <label className="studio-form-label">远景走向 (horizon_trend)</label>
+              <input
+                className="tb-input"
+                value={entityHorizonTrend}
+                onChange={(e) => setEntityHorizonTrend(e.target.value)}
+                placeholder="后续命运或剧情走向…"
+              />
+            </div>
+          </div>
+
+          <div className="studio-form-field">
+            <label className="studio-form-label">外在伪装表象 (mask_presentation)</label>
+            <textarea
+              className="tb-textarea"
+              rows={2}
+              value={entityMaskPresentation}
+              onChange={(e) => setEntityMaskPresentation(e.target.value)}
+              placeholder="在严格遮蔽或未揭底前，视角人物所见的表象…"
+            />
+          </div>
+
+          <div className="studio-form-field">
+            <label className="studio-form-label">暗线真相 (truth)</label>
+            <textarea
+              className="tb-textarea"
+              rows={2}
+              value={entityTruth}
+              onChange={(e) => setEntityTruth(e.target.value)}
+              placeholder="隐藏于幕后的真实设定（严格遮蔽模式下不向执笔代理泄露）…"
+            />
+          </div>
+
+          {entitySecretTier !== "open" ? (
+            <div className="studio-grid-2">
+              <div className="studio-form-field">
+                <label className="studio-form-label">盲读测试提问 (reader_question)</label>
+                <input
+                  className="tb-input"
+                  value={entityReaderQuestion}
+                  onChange={(e) => setEntityReaderQuestion(e.target.value)}
+                  placeholder="净室盲读代理需猜测的问题…"
+                />
+              </div>
+              <div className="studio-form-field">
+                <label className="studio-form-label">防泄底关键词（逗号分隔）</label>
+                <input
+                  className="tb-input"
+                  value={entitySecretKeywordsText}
+                  onChange={(e) => setEntitySecretKeywordsText(e.target.value)}
+                  placeholder="例如：萧承昭, 废太子"
+                />
+              </div>
+            </div>
+          ) : null}
+
+          <div className="studio-form-field">
+            <label className="studio-form-label">设定正文笔记 (Markdown Body)</label>
+            <textarea
+              className="tb-textarea"
+              rows={4}
+              value={entityBodyNotes}
+              onChange={(e) => setEntityBodyNotes(e.target.value)}
+              placeholder="补充背景细则、口癖、随身物品或人物关系备忘…"
+            />
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

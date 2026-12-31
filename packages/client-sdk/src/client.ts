@@ -4,6 +4,7 @@ import type {
   AcceptProposalResponse,
   AgentStreamEvent,
   AsOfSnapshotResponse,
+  CanonOverviewResponse,
   ContextTraceSnapshot,
   CreateDocumentRequest,
   CreateWorkspaceRequest,
@@ -23,9 +24,11 @@ import type {
   RunCheckpointRequest,
   RunCheckpointResponse,
   RunWriterTaskRequest,
+  SaveCanonDocRequest,
   SaveDocumentRequest,
   ToggleSpanMetaRequest,
   UpdateWorkspaceSettingsRequest,
+  UpsertCanonEntityRequest,
   VaultPreviewResponse,
   WorkspaceConfig,
   WorkspaceDetailResponse,
@@ -118,6 +121,11 @@ export interface TypibookClient {
     diagId: string,
     req: IgnoreDiagnosticRequest,
   ): Promise<Diagnostic>;
+
+  getCanon(wsId: string): Promise<CanonOverviewResponse>;
+  saveCanonDocs(wsId: string, req: SaveCanonDocRequest): Promise<CanonOverviewResponse>;
+  upsertCanonEntity(wsId: string, req: UpsertCanonEntityRequest): Promise<CanonOverviewResponse>;
+  deleteCanonEntity(wsId: string, entityId: string): Promise<CanonOverviewResponse>;
 
   getLedger(wsId: string): Promise<LedgerOverviewResponse>;
   resolveConflict(
@@ -591,6 +599,45 @@ export function createTypibookClient(
         }
       }
       return entries;
+    },
+
+    async getCanon(wsId: string): Promise<CanonOverviewResponse> {
+      return requestJson<CanonOverviewResponse>(
+        "GET",
+        `/api/v1/workspaces/${encodeSegment(wsId)}/canon`,
+      );
+    },
+
+    async saveCanonDocs(
+      wsId: string,
+      req: SaveCanonDocRequest,
+    ): Promise<CanonOverviewResponse> {
+      return requestJson<CanonOverviewResponse>(
+        "PUT",
+        `/api/v1/workspaces/${encodeSegment(wsId)}/canon`,
+        { body: req },
+      );
+    },
+
+    async upsertCanonEntity(
+      wsId: string,
+      req: UpsertCanonEntityRequest,
+    ): Promise<CanonOverviewResponse> {
+      return requestJson<CanonOverviewResponse>(
+        "POST",
+        `/api/v1/workspaces/${encodeSegment(wsId)}/canon/entities`,
+        { body: req },
+      );
+    },
+
+    async deleteCanonEntity(
+      wsId: string,
+      entityId: string,
+    ): Promise<CanonOverviewResponse> {
+      return requestJson<CanonOverviewResponse>(
+        "DELETE",
+        `/api/v1/workspaces/${encodeSegment(wsId)}/canon/entities/${encodeSegment(entityId)}`,
+      );
     },
 
     async previewVaultMask(
