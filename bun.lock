@@ -15,21 +15,21 @@
     },
     "packages/acp-harness": {
       "name": "@typibook/acp-harness",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
       },
     },
     "packages/client-sdk": {
       "name": "@typibook/client-sdk",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
       },
     },
     "packages/context-compiler": {
       "name": "@typibook/context-compiler",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
       },
@@ -39,14 +39,14 @@
     },
     "packages/contracts": {
       "name": "@typibook/contracts",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@sinclair/typebox": "^0.34.14",
       },
     },
     "packages/core-index": {
       "name": "@typibook/core-index",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
       },
@@ -56,7 +56,7 @@
     },
     "packages/core-text": {
       "name": "@typibook/core-text",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
         "yaml": "^2.7.0",
@@ -64,11 +64,11 @@
     },
     "packages/design-tokens": {
       "name": "@typibook/design-tokens",
-      "version": "0.1.0",
+      "version": "0.2.0",
     },
     "packages/engine": {
       "name": "@typibook/engine",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/acp-harness": "workspace:*",
         "@typibook/context-compiler": "workspace:*",
@@ -81,7 +81,7 @@
     },
     "packages/ui-kit": {
       "name": "@typibook/ui-kit",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/design-tokens": "workspace:*",
         "lucide-react": "^0.469.0",
@@ -90,7 +90,7 @@
     },
     "packages/verify-gate": {
       "name": "@typibook/verify-gate",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/contracts": "workspace:*",
         "@typibook/core-text": "workspace:*",
@@ -98,7 +98,7 @@
     },
     "packages/web-studio": {
       "name": "@typibook/web-studio",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@typibook/client-sdk": "workspace:*",
         "@typibook/contracts": "workspace:*",
