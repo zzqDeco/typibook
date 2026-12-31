@@ -260,8 +260,16 @@ export interface UpsertCanonEntityRequest {
   bodyNotes?: string;
 }
 
+export interface ExampleWorkspaceHint {
+  id: string;
+  name: string;
+  genre: GenreId;
+  rootPath: string;
+}
+
 export interface EngineHealthResponse {
   ok: boolean;
   version: string;
   harness: HarnessStatus;
+  examples?: ExampleWorkspaceHint[];
 }

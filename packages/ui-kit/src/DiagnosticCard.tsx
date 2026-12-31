@@ -6,7 +6,6 @@ import {
   EyeOff,
   Info,
   LocateFixed,
-  ShieldCheck,
 } from "lucide-react";
 import { Badge, Button, type BadgeTone } from "./primitives";
 
@@ -35,20 +34,33 @@ export interface DiagnosticCardProps {
 }
 
 const LAYER_META: Record<DiagnosticLayerView, { label: string; tone: BadgeTone }> = {
-  rule: { label: "规则", tone: "neutral" },
-  fact_narrow: { label: "窄问题事实", tone: "accent" },
-  blind_reader: { label: "净室盲读", tone: "gold" },
-  soft_critic: { label: "软评审", tone: "success" },
+  rule: { label: "文字规范", tone: "neutral" },
+  fact_narrow: { label: "设定核对", tone: "accent" },
+  blind_reader: { label: "悬念检查", tone: "gold" },
+  soft_critic: { label: "行文建议", tone: "success" },
 };
 
 const SEVERITY_META: Record<
   DiagnosticSeverityView,
   { label: string; tone: BadgeTone; icon: React.ReactNode }
 > = {
-  error: { label: "硬冲突", tone: "danger", icon: <AlertCircle size={12} /> },
-  warning: { label: "需留意", tone: "warning", icon: <AlertTriangle size={12} /> },
-  hint: { label: "润色建议", tone: "success", icon: <Info size={12} /> },
+  error: { label: "冲突", tone: "danger", icon: <AlertCircle size={12} /> },
+  warning: { label: "留意", tone: "warning", icon: <AlertTriangle size={12} /> },
+  hint: { label: "建议", tone: "success", icon: <Info size={12} /> },
 };
+
+const RUBRIC_LABELS: Record<string, string> = {
+  ai_cliche: "套话 / 忌词",
+  pov_drift: "视角越界",
+  rhythm_monotony: "句式节奏",
+  pacing_and_subtext: "节奏与潜台词",
+  fact_contradiction: "设定出入",
+  spoiler_leak: "悬念泄底",
+};
+
+function formatRubric(rubric: string): string {
+  return RUBRIC_LABELS[rubric] ?? rubric.replace(/_/g, " ");
+}
 
 export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
   id,
@@ -56,7 +68,6 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
   severity,
   rubric,
   quote,
-  quoteVerified,
   message,
   suggestion,
   status,
@@ -66,7 +77,7 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
   onIgnore,
 }) => {
   const [showIgnoreInput, setShowIgnoreInput] = useState(false);
-  const [rationale, setRationale] = useState("作者有意为之（叙事留白或修辞设计）");
+  const [rationale, setRationale] = useState("");
 
   const layerInfo = LAYER_META[layer];
   const sevInfo = SEVERITY_META[severity];
@@ -88,52 +99,42 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Badge tone={layerInfo.tone} size="sm">
-            {layerInfo.label}
-          </Badge>
           <Badge tone={sevInfo.tone} size="sm" icon={sevInfo.icon}>
             {sevInfo.label}
           </Badge>
-          <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)", fontWeight: 500 }}>
-            {rubric}
+          <Badge tone={layerInfo.tone} size="sm">
+            {layerInfo.label}
+          </Badge>
+          <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
+            {formatRubric(rubric)}
           </span>
         </div>
-        {status === "intentional_ignored" ? (
-          <Badge tone="neutral" size="sm" icon={<EyeOff size={11} />}>
-            已标记有意为之
-          </Badge>
-        ) : status === "stale" ? (
-          <Badge tone="neutral" size="sm">
-            已过期
-          </Badge>
-        ) : null}
+
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          {spanId && onLocateSpan ? (
+            <button
+              type="button"
+              className="tb-btn tb-btn-ghost tb-btn-sm"
+              style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+              onClick={() => onLocateSpan(spanId)}
+            >
+              <LocateFixed size={11} />
+              <span>定位</span>
+            </button>
+          ) : null}
+          {status === "intentional_ignored" ? (
+            <Badge tone="neutral" size="sm" icon={<EyeOff size={11} />}>
+              已忽略
+            </Badge>
+          ) : status === "stale" ? (
+            <Badge tone="neutral" size="sm">
+              已过期
+            </Badge>
+          ) : null}
+        </div>
       </div>
 
-      {quote ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-            <Badge
-              tone={quoteVerified ? "success" : "warning"}
-              size="sm"
-              icon={quoteVerified ? <ShieldCheck size={11} /> : <AlertTriangle size={11} />}
-            >
-              {quoteVerified ? "已核销原句" : "原句待核验"}
-            </Badge>
-            {spanId && onLocateSpan ? (
-              <button
-                type="button"
-                className="tb-btn tb-btn-ghost tb-btn-sm"
-                style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-                onClick={() => onLocateSpan(spanId)}
-              >
-                <LocateFixed size={11} />
-                <span>定位段落</span>
-              </button>
-            ) : null}
-          </div>
-          <blockquote className="tb-diag-quote">「{quote}」</blockquote>
-        </div>
-      ) : null}
+      {quote ? <blockquote className="tb-diag-quote">「{quote}」</blockquote> : null}
 
       <p style={{ margin: 0, fontSize: 13, color: "var(--tb-ink-primary)", lineHeight: 1.55 }}>
         {message}
@@ -157,7 +158,7 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
                 disabled={busy}
                 onClick={() => setShowIgnoreInput(true)}
               >
-                有意为之 (Ignore)
+                忽略
               </Button>
             </div>
           ) : (
@@ -166,7 +167,7 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
                 className="tb-input"
                 value={rationale}
                 onChange={(e) => setRationale(e.target.value)}
-                placeholder="记录刻意保留的理由，避免后续体检重复打扰..."
+                placeholder="备注忽略原因（可选）…"
                 style={{ fontSize: 12, padding: "5px 8px" }}
               />
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
@@ -182,11 +183,12 @@ export const DiagnosticCard: React.FC<DiagnosticCardProps> = ({
                   size="sm"
                   loading={busy}
                   onClick={() => {
-                    onIgnore(id, rationale.trim() || "作者有意为之");
+                    onIgnore(id, rationale.trim() || "有意保留");
                     setShowIgnoreInput(false);
+                    setRationale("");
                   }}
                 >
-                  确认忽略并记录
+                  确认忽略
                 </Button>
               </div>
             </div>

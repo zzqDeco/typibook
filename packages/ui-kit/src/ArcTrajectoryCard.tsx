@@ -39,6 +39,15 @@ const KIND_LABELS: Record<string, string> = {
   concept: "母题",
 };
 
+const ATTR_LABELS: Record<string, string> = {
+  location: "位置",
+  silver: "银两",
+  injury: "伤势",
+  status: "状态",
+  mood: "心绪",
+  item: "持有物",
+};
+
 const KNOWING_META: Record<KnowingChipLevel, { label: string; tone: BadgeTone }> = {
   knows: { label: "知情", tone: "success" },
   suspects: { label: "起疑", tone: "gold" },
@@ -78,9 +87,9 @@ export const ArcTrajectoryCard: React.FC<ArcTrajectoryCardProps> = ({
 
   const stages = [
     { key: "origin", label: "起点", text: originState, current: false },
-    { key: "turning", label: "关键转折", text: turningPoint, current: false },
-    { key: "current", label: "此刻截面", text: currentState, current: true },
-    { key: "horizon", label: "远期趋势", text: horizonTrend, current: false },
+    { key: "turning", label: "转折", text: turningPoint, current: false },
+    { key: "current", label: "当前", text: currentState, current: true },
+    { key: "horizon", label: "后续", text: horizonTrend, current: false },
   ];
 
   return (
@@ -89,37 +98,31 @@ export const ArcTrajectoryCard: React.FC<ArcTrajectoryCardProps> = ({
         style={{
           display: "flex",
           alignItems: "center",
-          justifyContent: "space-between",
           gap: 8,
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong
-            style={{
-              fontFamily: "var(--tb-font-serif)",
-              fontSize: 16,
-              color: "var(--tb-ink-primary)",
-            }}
+        <strong
+          style={{
+            fontFamily: "var(--tb-font-serif)",
+            fontSize: 16,
+            color: "var(--tb-ink-primary)",
+          }}
+        >
+          {effectiveName && effectiveName !== name ? `${effectiveName}（${name}）` : name}
+        </strong>
+        <Badge tone="neutral" size="sm">
+          {KIND_LABELS[kind] ?? kind}
+        </Badge>
+        {secretTier && secretTier !== "open" ? (
+          <Badge
+            tone={secretTier === "top_secret" ? "danger" : "gold"}
+            size="sm"
+            icon={<Shield size={11} />}
           >
-            {effectiveName && effectiveName !== name ? `${effectiveName}（${name}）` : name}
-          </strong>
-          <Badge tone="neutral" size="sm">
-            {KIND_LABELS[kind] ?? kind}
+            {secretTier === "top_secret" ? "绝密" : "机密"}
           </Badge>
-          {secretTier && secretTier !== "open" ? (
-            <Badge
-              tone={secretTier === "top_secret" ? "danger" : "gold"}
-              size="sm"
-              icon={<Shield size={11} />}
-            >
-              {secretTier === "top_secret" ? "绝密级" : "机密级"}
-            </Badge>
-          ) : null}
-        </div>
-        <span style={{ fontFamily: "var(--tb-font-mono)", fontSize: 11, color: "var(--tb-ink-muted)" }}>
-          {symbolId}
-        </span>
+        ) : null}
       </div>
 
       <div
@@ -146,11 +149,11 @@ export const ArcTrajectoryCard: React.FC<ArcTrajectoryCardProps> = ({
       {attrEntries.length > 0 ? (
         <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)", marginRight: 2 }}>
-            当前状态属性：
+            状态：
           </span>
           {attrEntries.map(([k, v]) => (
             <Badge key={k} tone="neutral" size="sm">
-              {k}：{formatAttrValue(v)}
+              {ATTR_LABELS[k] ?? k}：{formatAttrValue(v)}
             </Badge>
           ))}
         </div>
@@ -169,7 +172,7 @@ export const ArcTrajectoryCard: React.FC<ArcTrajectoryCardProps> = ({
             }}
           >
             <Eye size={12} />
-            Who Knows What：
+            知情状态：
           </span>
           {knowingEntries.map(([secretKey, level]) => {
             const meta = KNOWING_META[level] ?? KNOWING_META.unaware;

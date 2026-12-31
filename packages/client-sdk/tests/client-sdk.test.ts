@@ -418,12 +418,14 @@ describe("@typibook/client-sdk", () => {
       bodyNotes: "茶楼掌柜",
     });
     await client.deleteCanonEntity("ws-1", "lin-yan");
+    await client.closeWorkspace("ws-1");
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon",
       "PUT http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon",
       "POST http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon/entities",
       "DELETE http://127.0.0.1:4320/api/v1/workspaces/ws-1/canon/entities/lin-yan",
+      "DELETE http://127.0.0.1:4320/api/v1/workspaces/ws-1",
     ]);
     expect((calls[1].body as { northStarMarkdown: string }).northStarMarkdown).toBe("# 新主旨");
     expect((calls[2].body as { id: string }).id).toBe("lin-yan");

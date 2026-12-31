@@ -44,7 +44,9 @@ async function main(): Promise<void> {
 
   const dirs = explicitWorkspace
     ? [path.resolve(explicitWorkspace)]
-    : discoverExampleWorkspaces(repoRoot);
+    : cmd === "serve" && !args.includes("--examples")
+      ? []
+      : discoverExampleWorkspaces(repoRoot);
 
   for (const dir of dirs) {
     await engine.openLocalWorkspace(dir, {
