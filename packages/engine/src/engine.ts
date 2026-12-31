@@ -10,15 +10,19 @@ import type {
   AsOfSnapshotResponse,
   BiTemporalAssertion,
   BlindReaderGuess,
+  ChapterDigest,
   CompiledWorkspace,
   ContextTraceSnapshot,
   CreateDocumentRequest,
+  CreateWorkspaceRequest,
   DerivedIndexPort,
   Diagnostic,
+  ExportWorkspaceResponse,
   HarnessStatus,
   IgnoreDiagnosticRequest,
   LedgerOverviewResponse,
   MediatedToolHandlers,
+  MountWorkspaceRequest,
   ParsedDocument,
   Proposal,
   PseudonymEntry,
@@ -37,13 +41,17 @@ import type {
   ViewToken,
   WorkspaceConfig,
   WorkspaceDetailResponse,
+  WorkspaceStateCachePort,
+  WorkspaceStateSnapshot,
   WorkspaceStoragePort,
   WorkspaceSummary,
+  WorkspaceWatchEvent,
 } from "@typibook/contracts";
 import {
   buildSpanPatchHunk,
   computeContentHash,
   parseDocument,
+  reconcileAnchors,
   runDeterministicHardGate,
   serializeDocument,
   updateDocumentFrontmatter,
@@ -60,6 +68,7 @@ import {
   InMemoryIndexAdapter,
   rebuildIndexFromStorage,
   SqliteIndexAdapter,
+  synthesizeHeuristicChapterDigest,
 } from "@typibook/core-index";
 import {
   compileWorkspaceContext,
@@ -78,16 +87,25 @@ import {
   parseCanonEntitiesFromFiles,
   parseStyleSpecMarkdown,
 } from "./canon-parser";
-import { LocalFileTraceStore, LocalFsStorageAdapter } from "./storage-fs";
-import { InMemoryTraceStore } from "./storage-memory";
+import { LocalFileStateCache, LocalFileTraceStore, LocalFsStorageAdapter } from "./storage-fs";
+import { InMemoryStateCache, InMemoryTraceStore } from "./storage-memory";
+import { WorkspaceFileWatcher } from "./file-watcher";
 
 interface WorkspaceSlot {
   storage: WorkspaceStoragePort;
   index: DerivedIndexPort;
   traceStore: TraceStorePort;
+  stateCache: WorkspaceStateCachePort;
   proposals: ProposalManager;
   vault: InMemoryPseudonymVault;
   diagnosticsByDoc: Map<string, Diagnostic[]>;
+  knownDocHashByPath: Map<string, string>;
+  canonFingerprint: string;
+  configFingerprint: string;
+  listeners: Set<(event: WorkspaceWatchEvent) => void>;
+  watcher?: WorkspaceFileWatcher;
+  syncChain: Promise<void>;
+  disposed: boolean;
   useMockRuntime: boolean;
 }
 
@@ -112,6 +130,48 @@ function slugifyFileName(title: string, tick: number): string {
     .replace(/\s+/g, "-")
     .slice(0, 48);
   return `${padded}-${clean || "untitled"}.md`;
+}
+
+function deriveDocIdFromPath(relativePath: string): string {
+  const base = relativePath.split("/").pop() ?? relativePath;
+  const withoutExt = base.replace(/\.[^.]+$/, "");
+  return withoutExt || base;
+}
+
+function deriveTickFromPath(relativePath: string, fallbackTick: number): number {
+  const base = relativePath.split("/").pop() ?? relativePath;
+  const match = base.match(/^(\d+)(?:[-_.\s]|$)/);
+  if (match) {
+    return Number.parseInt(match[1], 10);
+  }
+  return fallbackTick;
+}
+
+function slugifyWorkspaceId(raw: string): string {
+  const base = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return base || `workspace-${Date.now().toString(36)}`;
+}
+
+async function computeCanonFingerprint(storage: WorkspaceStoragePort): Promise<string> {
+  const files = (await storage.listCanonFiles()).slice().sort();
+  const chunks: string[] = [];
+  for (const rel of files) {
+    const content = await storage.readCanonFile(rel);
+    if (content !== null) {
+      chunks.push(`${rel}\0${content}`);
+    }
+  }
+  return computeContentHash(chunks.join("\n---\n"));
+}
+
+async function computeConfigFingerprint(storage: WorkspaceStoragePort): Promise<string> {
+  const cfg = await storage.readConfig();
+  return computeContentHash(JSON.stringify(cfg));
 }
 
 /**
@@ -150,37 +210,191 @@ export class TypibookEngine {
     return target === "mock" ? this.mockRuntime : this.acpRuntime;
   }
 
+  private emitWatchEvent(slot: WorkspaceSlot, event: WorkspaceWatchEvent): void {
+    for (const listener of slot.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
+  }
+
+  subscribeWorkspaceEvents(
+    workspaceId: string,
+    listener: (event: WorkspaceWatchEvent) => void,
+  ): () => void {
+    const slot = this.getSlot(workspaceId);
+    slot.listeners.add(listener);
+    return () => {
+      slot.listeners.delete(listener);
+    };
+  }
+
+  private async persistSlotState(slot: WorkspaceSlot): Promise<void> {
+    const exported = slot.proposals.exportState();
+    const nonRuleDiagnostics: Diagnostic[] = [];
+    for (const list of slot.diagnosticsByDoc.values()) {
+      for (const diag of list) {
+        if (diag.layer !== "rule") {
+          nonRuleDiagnostics.push(diag);
+        }
+      }
+    }
+
+    const [chapterDigests, allExtracted, ledgerAssertions] = await Promise.all([
+      slot.index.listChapterDigests(),
+      slot.index.listAssertions({ source: "extracted" }),
+      slot.storage.readAssertionsLedger(),
+    ]);
+    const ledgerIds = new Set(ledgerAssertions.map((a) => a.id));
+    const transientExtracted = allExtracted.filter((a) => !ledgerIds.has(a.id));
+
+    const snapshot: WorkspaceStateSnapshot = {
+      version: 1,
+      workspaceId: slot.storage.workspaceId,
+      updatedAt: new Date().toISOString(),
+      proposals: exported.proposals,
+      docTargets: exported.docTargets,
+      undoStacks: exported.undoStacks,
+      nonRuleDiagnostics,
+      chapterDigests,
+      extractedAssertions: transientExtracted,
+    };
+
+    await slot.stateCache.saveState(snapshot);
+  }
+
+  private async hydrateSlotStateFromCache(slot: WorkspaceSlot): Promise<void> {
+    const snapshot = await slot.stateCache.loadState();
+    if (!snapshot) return;
+
+    const docs = await slot.index.listDocuments();
+    const docById = new Map(docs.map((d) => [d.meta.docId, d]));
+
+    // Restore derived extracted assertions for still-existing chapters
+    const validExtracted = snapshot.extractedAssertions.filter(
+      (a) => !a.chapterDocId || docById.has(a.chapterDocId),
+    );
+    if (validExtracted.length > 0) {
+      await slot.index.upsertAssertions(validExtracted);
+    }
+
+    // Restore rolling chapter digests for still-existing chapters
+    for (const digest of snapshot.chapterDigests) {
+      if (docById.has(digest.docId)) {
+        await slot.index.upsertChapterDigest(digest);
+      }
+    }
+
+    // Restore pending/historical proposals & undo stacks
+    slot.proposals.hydrateState({
+      proposals: snapshot.proposals,
+      docTargets: snapshot.docTargets,
+      undoStacks: snapshot.undoStacks,
+    });
+
+    // Merge non-rule diagnostics & evaluate staleness against current manuscripts
+    const decisions = await slot.storage.readDecisionsLedger();
+    const nonRuleByDoc = new Map<string, Diagnostic[]>();
+    for (const diag of snapshot.nonRuleDiagnostics) {
+      if (!docById.has(diag.docId)) continue;
+      const list = nonRuleByDoc.get(diag.docId) ?? [];
+      list.push(diag);
+      nonRuleByDoc.set(diag.docId, list);
+    }
+
+    for (const [docId, nonRuleList] of nonRuleByDoc.entries()) {
+      const doc = docById.get(docId)!;
+      const existingStatic = (slot.diagnosticsByDoc.get(docId) ?? []).filter(
+        (d) => d.layer === "rule",
+      );
+      const projected = applyDecisionsAndStaleness(
+        [...existingStatic, ...nonRuleList],
+        decisions,
+        doc,
+      );
+      slot.diagnosticsByDoc.set(docId, projected);
+    }
+  }
+
+  private async refreshSlotFingerprints(slot: WorkspaceSlot): Promise<void> {
+    const docs = await slot.index.listDocuments();
+    slot.knownDocHashByPath.clear();
+    for (const doc of docs) {
+      slot.knownDocHashByPath.set(doc.meta.path, doc.meta.contentHash);
+    }
+    slot.canonFingerprint = await computeCanonFingerprint(slot.storage);
+    slot.configFingerprint = await computeConfigFingerprint(slot.storage);
+  }
+
   async registerWorkspace(params: {
     storage: WorkspaceStoragePort;
     index?: DerivedIndexPort;
     traceStore?: TraceStorePort;
+    stateCache?: WorkspaceStateCachePort;
     useMockRuntime?: boolean;
+    watchFiles?: boolean;
+    watchDebounceMs?: number;
   }): Promise<WorkspaceDetailResponse> {
     const { storage } = params;
     const index =
       params.index ?? new InMemoryIndexAdapter({ workspaceId: storage.workspaceId });
     const traceStore = params.traceStore ?? new InMemoryTraceStore();
+    const stateCache = params.stateCache ?? new InMemoryStateCache();
     const vault = await InMemoryPseudonymVault.fromStorage(storage);
     const proposals = new ProposalManager({ storage });
+
+    const existingSlot = this.workspaces.get(storage.workspaceId);
+    if (existingSlot) {
+      existingSlot.watcher?.close();
+      await existingSlot.index.close();
+    }
 
     const slot: WorkspaceSlot = {
       storage,
       index,
       traceStore,
+      stateCache,
       proposals,
       vault,
       diagnosticsByDoc: new Map(),
+      knownDocHashByPath: new Map(),
+      canonFingerprint: "",
+      configFingerprint: "",
+      listeners: new Set(),
+      syncChain: Promise.resolve(),
+      disposed: false,
       useMockRuntime: params.useMockRuntime ?? this.defaultRuntime === "mock",
     };
 
     this.workspaces.set(storage.workspaceId, slot);
-    await this.rebuildWorkspaceIndex(storage.workspaceId);
+    await this.rebuildWorkspaceIndex(storage.workspaceId, { hydrateFromCache: true });
+
+    if (params.watchFiles && storage.physicalRootPath) {
+      slot.watcher = new WorkspaceFileWatcher({
+        rootDir: storage.physicalRootPath,
+        debounceMs: params.watchDebounceMs,
+        onTrigger: () => {
+          if (slot.disposed) return;
+          void this.syncExternalChanges(storage.workspaceId).catch(() => {
+            // Ignore shutdown races
+          });
+        },
+      });
+    }
+
     return this.getWorkspaceDetail(storage.workspaceId);
   }
 
   async openLocalWorkspace(
     rootDir: string,
-    options?: { workspaceId?: string; useMockRuntime?: boolean },
+    options?: {
+      workspaceId?: string;
+      useMockRuntime?: boolean;
+      watchFiles?: boolean;
+      watchDebounceMs?: number;
+    },
   ): Promise<WorkspaceDetailResponse> {
     const storage = new LocalFsStorageAdapter(rootDir, options?.workspaceId);
     const config = await storage.readConfig();
@@ -192,12 +406,348 @@ export class TypibookEngine {
       workspaceId: effectiveStorage.workspaceId,
     });
     const traceStore = new LocalFileTraceStore(effectiveStorage.physicalRootPath);
+    const stateCache = new LocalFileStateCache(effectiveStorage.physicalRootPath);
     return this.registerWorkspace({
       storage: effectiveStorage,
       index,
       traceStore,
+      stateCache,
       useMockRuntime: options?.useMockRuntime,
+      watchFiles: options?.watchFiles,
+      watchDebounceMs: options?.watchDebounceMs,
     });
+  }
+
+  async initLocalWorkspace(req: CreateWorkspaceRequest): Promise<WorkspaceDetailResponse> {
+    const rawRoot = req.rootPath?.trim();
+    if (!rawRoot) {
+      throw new Error("rootPath is required to initialize a local workspace.");
+    }
+    const rootDir = path.resolve(rawRoot);
+    const configPath = path.join(rootDir, "typibook.yaml");
+    if (fs.existsSync(configPath)) {
+      throw new Error(`Workspace already initialized at ${rootDir} (typibook.yaml exists).`);
+    }
+
+    const pack = getGenrePack(req.genre);
+    const wsId = slugifyWorkspaceId(req.id?.trim() || path.basename(rootDir) || req.name);
+    const name = req.name.trim() || wsId;
+
+    fs.mkdirSync(path.join(rootDir, "manuscript"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, "canon", "entities"), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, ".typibook", "ledger"), { recursive: true });
+
+    const gitignorePath = path.join(rootDir, ".gitignore");
+    if (!fs.existsSync(gitignorePath)) {
+      fs.writeFileSync(
+        gitignorePath,
+        [".typibook/cache/", ".typibook/local/", "*.sqlite", "*.sqlite-wal", "*.sqlite-shm", ""].join(
+          "\n",
+        ),
+        "utf8",
+      );
+    }
+
+    const storage = new LocalFsStorageAdapter(rootDir, wsId);
+    const config: WorkspaceConfig = {
+      id: wsId,
+      name,
+      genre: req.genre,
+      privacy: req.privacy ?? pack.defaultPrivacy,
+      transparencyMode: req.transparencyMode ?? pack.defaultTransparency,
+      agents: {
+        writer: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+        extractor: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+        blind_reader: createFxRoleConfig({ model: "gemini-3.5-flash-lite", effort: "low" }),
+      },
+    };
+    await storage.writeConfig(config);
+
+    const northStarBody =
+      req.northStar?.trim() ||
+      (req.genre === "diary"
+        ? "忠实记录日常切片与内心诚实感受，不刻意拔高或煽情。"
+        : req.genre === "essay"
+          ? "从具体切口展开思考，保留真实洞察与克制余韵。"
+          : "在克制而具体的叙事推进中，围绕核心意象与人物抉择展开全篇。");
+    await storage.writeCanonFile("north-star.md", `# ${name} · 北极星主旨\n\n${northStarBody}\n`);
+
+    await storage.writeCanonFile(
+      "style.md",
+      [
+        `# ${name} · 文风锚点`,
+        "",
+        "## Stance",
+        "克制、准确、以动作与细节替代直白解释。",
+        "",
+        "## Taboo",
+        "- 空气仿佛静止",
+        "- 一股暖流涌上心头",
+        "- 不禁陷入了沉思",
+        "",
+      ].join("\n"),
+    );
+
+    const chapterTitle =
+      req.initialChapterTitle?.trim() ||
+      (req.genre === "diary" ? "第一则随记" : req.genre === "essay" ? "开篇札记" : "第一章 起笔");
+    const firstFile = slugifyFileName(chapterTitle, 1);
+    const starterBody =
+      req.genre === "diary"
+        ? "今天起在这里记录真实的片段；如需隐藏某段私密想法，可用 <!-- private --> 标记。\n"
+        : "（在此落下第一段正文，或直接用右侧与底部「按大局续写」起稿。）\n";
+    const initialRaw = serializeDocument(
+      {
+        title: chapterTitle,
+        privacy: config.privacy,
+        phase: "accumulate",
+        tension: 40,
+      },
+      starterBody,
+    );
+    await storage.writeManuscript(firstFile, initialRaw);
+
+    return this.openLocalWorkspace(rootDir, {
+      workspaceId: wsId,
+      watchFiles: true,
+    });
+  }
+
+  async mountLocalWorkspace(req: MountWorkspaceRequest): Promise<WorkspaceDetailResponse> {
+    const rawRoot = req.rootPath?.trim();
+    if (!rawRoot) {
+      throw new Error("rootPath is required to mount a local workspace.");
+    }
+    const rootDir = path.resolve(rawRoot);
+    if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+      throw new Error(`Directory not found: ${rootDir}`);
+    }
+
+    // Idempotent mount if this physical root is already open
+    for (const [existingId, slot] of this.workspaces.entries()) {
+      if (slot.storage.physicalRootPath === rootDir) {
+        await this.syncExternalChanges(existingId);
+        return this.getWorkspaceDetail(existingId);
+      }
+    }
+
+    const hasConfig = fs.existsSync(path.join(rootDir, "typibook.yaml"));
+    const hasManuscript = fs.existsSync(path.join(rootDir, "manuscript"));
+    if (!hasConfig && !hasManuscript) {
+      throw new Error(
+        `未在 ${rootDir} 检测到 typibook.yaml 或 manuscript/ 目录；请先使用新建向导初始化。`,
+      );
+    }
+
+    return this.openLocalWorkspace(rootDir, {
+      workspaceId: req.workspaceId,
+      useMockRuntime: req.useMockRuntime,
+      watchFiles: true,
+    });
+  }
+
+  async exportWorkspaceMarkdown(
+    workspaceId: string,
+    options?: { includePrivate?: boolean },
+  ): Promise<ExportWorkspaceResponse> {
+    const slot = this.getSlot(workspaceId);
+    const config = await slot.storage.readConfig();
+    const docs = (await slot.index.listDocuments()).sort(
+      (a, b) => a.meta.tick - b.meta.tick || a.meta.docId.localeCompare(b.meta.docId),
+    );
+    const includePrivate = options?.includePrivate === true;
+
+    const sections: string[] = [`# ${config.name}`];
+    let totalWords = 0;
+
+    for (const doc of docs) {
+      const visibleSpans = doc.spans.filter((s) => includePrivate || !s.isPrivate);
+      const body = visibleSpans.map((s) => s.text.trim()).filter(Boolean).join("\n\n");
+      totalWords += visibleSpans.reduce((sum, s) => sum + s.text.replace(/\s+/g, "").length, 0);
+      sections.push(`## ${doc.meta.title}\n\n${body}`);
+    }
+
+    const safeName = config.name.replace(/[/\\:*?"<>|]/g, "-").trim() || config.id;
+    return {
+      workspaceId: config.id,
+      name: config.name,
+      filename: `${safeName}.md`,
+      format: "markdown_bundle",
+      markdown: `${sections.join("\n\n---\n\n")}\n`,
+      documentCount: docs.length,
+      totalWords,
+      exportedAt: new Date().toISOString(),
+    };
+  }
+
+  async syncExternalChanges(workspaceId: string): Promise<WorkspaceWatchEvent[]> {
+    const slot = this.getSlot(workspaceId);
+    if (slot.disposed) return [];
+    let emitted: WorkspaceWatchEvent[] = [];
+
+    const task = async () => {
+      if (slot.disposed) return;
+      const events: WorkspaceWatchEvent[] = [];
+      const now = Date.now();
+      let mutated = false;
+
+      const [diskPaths, indexedDocs] = await Promise.all([
+        slot.storage.listManuscriptFiles(),
+        slot.index.listDocuments(),
+      ]);
+      const diskPathSet = new Set(diskPaths);
+      const indexedByPath = new Map(indexedDocs.map((d) => [d.meta.path, d]));
+      let maxTick = indexedDocs.reduce((m, d) => Math.max(m, d.meta.tick), 0);
+
+      // 1. Deleted manuscripts
+      for (const oldDoc of indexedDocs) {
+        if (!diskPathSet.has(oldDoc.meta.path)) {
+          await slot.index.deleteDocument(oldDoc.meta.docId);
+          slot.diagnosticsByDoc.delete(oldDoc.meta.docId);
+          slot.knownDocHashByPath.delete(oldDoc.meta.path);
+          mutated = true;
+          events.push({
+            type: "document_deleted",
+            workspaceId,
+            docId: oldDoc.meta.docId,
+            relativePath: oldDoc.meta.path,
+            timestamp: now,
+          });
+        }
+      }
+
+      // 2. Added or externally modified manuscripts
+      for (const relPath of diskPaths) {
+        const raw = await slot.storage.readManuscript(relPath);
+        if (raw === null) continue;
+        const diskHash = computeContentHash(raw);
+        const existing = indexedByPath.get(relPath);
+
+        if (!existing) {
+          maxTick += 1;
+          const docId = deriveDocIdFromPath(relPath);
+          const tick = deriveTickFromPath(relPath, maxTick);
+          maxTick = Math.max(maxTick, tick);
+          const parsed = parseDocument(docId, relPath, raw, tick);
+          await slot.index.upsertDocument(parsed);
+          slot.knownDocHashByPath.set(relPath, parsed.meta.contentHash);
+          await this.refreshStaticDiagnostics(slot, parsed);
+          mutated = true;
+          events.push({
+            type: "document_created",
+            workspaceId,
+            docId: parsed.meta.docId,
+            relativePath: relPath,
+            timestamp: now,
+          });
+          continue;
+        }
+
+        const knownHash = slot.knownDocHashByPath.get(relPath);
+        if (diskHash === knownHash || diskHash === existing.meta.contentHash) {
+          continue;
+        }
+
+        const updated = parseDocument(existing.meta.docId, relPath, raw, existing.meta.tick);
+        const reconcileEntries = reconcileAnchors(existing.spans, updated.spans);
+        let exact = 0;
+        let relocated = 0;
+        let disconnected = 0;
+        const spanIdRemap = new Map<string, string>();
+
+        for (const entry of reconcileEntries) {
+          if (entry.status === "exact") {
+            exact += 1;
+            if (entry.newSpanId) spanIdRemap.set(entry.oldSpanId, entry.newSpanId);
+          } else if (entry.status === "relocated") {
+            relocated += 1;
+            if (entry.newSpanId) spanIdRemap.set(entry.oldSpanId, entry.newSpanId);
+          } else {
+            disconnected += 1;
+          }
+        }
+
+        // Relocate existing non-rule diagnostics to updated spanIds before staleness evaluation
+        const priorDiags = slot.diagnosticsByDoc.get(existing.meta.docId);
+        if (priorDiags && priorDiags.length > 0) {
+          slot.diagnosticsByDoc.set(
+            existing.meta.docId,
+            priorDiags.map((d) => {
+              const mapped = spanIdRemap.get(d.spanId);
+              return mapped && mapped !== d.spanId ? { ...d, spanId: mapped } : d;
+            }),
+          );
+        }
+
+        await slot.index.upsertDocument(updated);
+        slot.knownDocHashByPath.set(relPath, updated.meta.contentHash);
+        await this.refreshStaticDiagnostics(slot, updated);
+        mutated = true;
+        events.push({
+          type: "document_updated",
+          workspaceId,
+          docId: updated.meta.docId,
+          relativePath: relPath,
+          reconcileSummary: { exact, relocated, disconnected },
+          timestamp: now,
+        });
+      }
+
+      // 3. Canon changes (entities / north-star / style.md)
+      const nextCanonFp = await computeCanonFingerprint(slot.storage);
+      if (nextCanonFp !== slot.canonFingerprint) {
+        slot.canonFingerprint = nextCanonFp;
+        const canonPaths = (await slot.storage.listCanonFiles()).slice().sort();
+        const canonFiles: Array<{ path: string; content: string }> = [];
+        for (const cp of canonPaths) {
+          const content = await slot.storage.readCanonFile(cp);
+          if (content !== null) canonFiles.push({ path: cp, content });
+        }
+        const { symbols, assertions: canonAssertions } = parseCanonEntitiesFromFiles(
+          workspaceId,
+          canonFiles,
+        );
+        for (const sym of symbols) {
+          await slot.index.upsertSymbol(sym);
+        }
+        if (canonAssertions.length > 0) {
+          await slot.index.upsertAssertions(canonAssertions);
+        }
+        const currentDocs = await slot.index.listDocuments();
+        for (const doc of currentDocs) {
+          await this.refreshStaticDiagnostics(slot, doc);
+        }
+        mutated = true;
+        events.push({
+          type: "canon_updated",
+          workspaceId,
+          timestamp: now,
+        });
+      }
+
+      // 4. Config changes (typibook.yaml)
+      const nextConfigFp = await computeConfigFingerprint(slot.storage);
+      if (nextConfigFp !== slot.configFingerprint) {
+        slot.configFingerprint = nextConfigFp;
+        events.push({
+          type: "config_updated",
+          workspaceId,
+          timestamp: now,
+        });
+      }
+
+      if (mutated) {
+        await this.persistSlotState(slot);
+      }
+      for (const ev of events) {
+        this.emitWatchEvent(slot, ev);
+      }
+      emitted = events;
+    };
+
+    slot.syncChain = slot.syncChain.then(task, task);
+    await slot.syncChain;
+    return emitted;
   }
 
   async getHarnessStatus(): Promise<HarnessStatus> {
@@ -233,6 +783,9 @@ export class TypibookEngine {
         pendingProposals,
         activeDiagnostics,
         storageKind: slot.storage.storageKind,
+        ...(slot.storage.physicalRootPath
+          ? { physicalRootPath: slot.storage.physicalRootPath }
+          : {}),
       });
     }
     return out;
@@ -264,10 +817,14 @@ export class TypibookEngine {
         pendingProposals,
         activeDiagnostics,
         storageKind: slot.storage.storageKind,
+        ...(slot.storage.physicalRootPath
+          ? { physicalRootPath: slot.storage.physicalRootPath }
+          : {}),
       },
       config,
       genrePack,
       documents: docs.map((d) => d.meta),
+      canRevertDocIds: slot.proposals.listRevertableDocIds(),
     };
   }
 
@@ -300,15 +857,29 @@ export class TypibookEngine {
     }
 
     await slot.storage.writeConfig(config);
+    slot.configFingerprint = await computeConfigFingerprint(slot.storage);
     return this.getWorkspaceDetail(workspaceId);
   }
 
   async rebuildWorkspaceIndex(
     workspaceId: string,
+    options?: { hydrateFromCache?: boolean },
   ): Promise<{ ok: boolean; documentCount: number; symbolCount: number; assertionCount: number }> {
     const slot = this.getSlot(workspaceId);
+    const cachePresent = (await slot.stateCache.loadState()) !== null;
 
-    // If local FS SQLite cache exists, clearing it proves Principle 1 (derived view is 100% rebuildable)
+    // Preserve active in-memory transient state if cache still exists on disk and this isn't startup hydration
+    const preservedDigests =
+      !options?.hydrateFromCache && cachePresent ? await slot.index.listChapterDigests() : [];
+    const preservedNonRuleByDoc = new Map<string, Diagnostic[]>();
+    if (!options?.hydrateFromCache && cachePresent) {
+      for (const [dId, list] of slot.diagnosticsByDoc.entries()) {
+        const nonRule = list.filter((d) => d.layer !== "rule");
+        if (nonRule.length > 0) preservedNonRuleByDoc.set(dId, nonRule);
+      }
+    }
+
+    // Rebuild authoritative derived index from pure text + canon + human ledger
     const stats = await rebuildIndexFromStorage(
       slot.index,
       slot.storage,
@@ -320,6 +891,7 @@ export class TypibookEngine {
 
     // Refresh Tier 0 static diagnostics on all indexed docs
     const docs = await slot.index.listDocuments();
+    const docIdSet = new Set(docs.map((d) => d.meta.docId));
     const styleRaw = await slot.storage.readCanonFile("style.md");
     const styleSpec = parseStyleSpecMarkdown(styleRaw);
     const decisions = await slot.storage.readDecisionsLedger();
@@ -333,9 +905,30 @@ export class TypibookEngine {
         extraTabooPhrases: styleSpec.tabooPhrases,
         disablePovCheck: !pack.enableFactContradictionLint,
       });
-      const projected = applyDecisionsAndStaleness(staticRes.diagnostics, decisions, doc);
+      const nonRule = preservedNonRuleByDoc.get(doc.meta.docId) ?? [];
+      const projected = applyDecisionsAndStaleness(
+        [...staticRes.diagnostics, ...nonRule],
+        decisions,
+        doc,
+      );
       slot.diagnosticsByDoc.set(doc.meta.docId, projected);
     }
+
+    if (options?.hydrateFromCache) {
+      await this.hydrateSlotStateFromCache(slot);
+    } else if (!cachePresent) {
+      // Cache was wiped on disk -> clean reset of transient in-memory proposals
+      slot.proposals.hydrateState({});
+    } else {
+      for (const digest of preservedDigests) {
+        if (docIdSet.has(digest.docId)) {
+          await slot.index.upsertChapterDigest(digest);
+        }
+      }
+      await this.persistSlotState(slot);
+    }
+
+    await this.refreshSlotFingerprints(slot);
 
     return { ok: true, ...stats };
   }
@@ -372,10 +965,12 @@ export class TypibookEngine {
       req.initialBody?.trim() || "（新篇章起笔处……）",
     );
 
-    await slot.storage.writeManuscript(relPath, rawText);
     const parsed = parseDocument(docId, relPath, rawText, nextTick);
+    slot.knownDocHashByPath.set(relPath, parsed.meta.contentHash);
+    await slot.storage.writeManuscript(relPath, rawText);
     await slot.index.upsertDocument(parsed);
     await this.refreshStaticDiagnostics(slot, parsed);
+    await this.persistSlotState(slot);
     return parsed;
   }
 
@@ -414,15 +1009,17 @@ export class TypibookEngine {
       throw new Error(`Document not found: ${docId}`);
     }
 
-    await slot.storage.writeManuscript(existing.meta.path, req.rawText);
     const updated = parseDocument(
       existing.meta.docId,
       existing.meta.path,
       req.rawText,
       existing.meta.tick,
     );
+    slot.knownDocHashByPath.set(existing.meta.path, updated.meta.contentHash);
+    await slot.storage.writeManuscript(existing.meta.path, req.rawText);
     await slot.index.upsertDocument(updated);
     const staticDiagnostics = await this.refreshStaticDiagnostics(slot, updated);
+    await this.persistSlotState(slot);
     return { document: updated, staticDiagnostics };
   }
 
@@ -496,6 +1093,10 @@ export class TypibookEngine {
     const result = await slot.proposals.acceptProposal(proposalId, req.selectedHunkIds);
 
     if (result.updatedDoc) {
+      slot.knownDocHashByPath.set(
+        result.updatedDoc.meta.path,
+        result.updatedDoc.meta.contentHash,
+      );
       await slot.index.upsertDocument(result.updatedDoc);
       await this.refreshStaticDiagnostics(slot, result.updatedDoc);
     }
@@ -512,6 +1113,8 @@ export class TypibookEngine {
       });
     }
 
+    await this.persistSlotState(slot);
+
     return {
       proposal: result.proposal,
       document: result.updatedDoc,
@@ -525,6 +1128,7 @@ export class TypibookEngine {
     if (!rejected) {
       throw new Error(`Proposal not found: ${proposalId}`);
     }
+    await this.persistSlotState(slot);
     return rejected;
   }
 
@@ -542,8 +1146,10 @@ export class TypibookEngine {
     if (!restored) {
       return { reverted: false, document: null };
     }
+    slot.knownDocHashByPath.set(restored.meta.path, restored.meta.contentHash);
     await slot.index.upsertDocument(restored);
     await this.refreshStaticDiagnostics(slot, restored);
+    await this.persistSlotState(slot);
     return { reverted: true, document: restored };
   }
 
@@ -596,6 +1202,7 @@ export class TypibookEngine {
       doc,
     );
     slot.diagnosticsByDoc.set(ownerDocId, updatedList);
+    await this.persistSlotState(slot);
     return updatedList.find((d) => d.id === diagId) ?? { ...found, status: "intentional_ignored" };
   }
 
@@ -649,6 +1256,8 @@ export class TypibookEngine {
       rationale: req.rationale ?? req.resolution,
       createdAt: new Date().toISOString(),
     });
+
+    await this.persistSlotState(slot);
 
     return { proposal: slot.proposals.getProposal(proposalId)!, resolved: true };
   }
@@ -935,6 +1544,21 @@ export class TypibookEngine {
       tokenUsage: result.tokenUsage,
     };
     await slot.traceStore.saveTrace(trace);
+    await this.persistSlotState(slot);
+
+    const assistantErrText = result.finalAssistantText.trim();
+    if (
+      !result.submittedViaMcp &&
+      !createdProseProposal &&
+      outlineProposals.length === 0 &&
+      assistantErrText.length > 0 &&
+      /^HTTP\s+[45]\d\d\b|allowance used up|quota|rate limit|unauthorized/i.test(
+        assistantErrText,
+      )
+    ) {
+      emit({ type: "error", message: assistantErrText, timestamp: Date.now() });
+    }
+
     emit({ type: "done", traceId, timestamp: Date.now() });
 
     return {
@@ -1070,6 +1694,7 @@ export class TypibookEngine {
     let conflictProposals: Proposal[] = [];
     let verifiedDiagnostics: Diagnostic[] = [];
     let discardedHallucinations = 0;
+    let derivedDigest: ChapterDigest | undefined;
 
     const handlers: MediatedToolHandlers = {
       getCheckpointMaterial: async () => material,
@@ -1124,6 +1749,36 @@ export class TypibookEngine {
 
         if (acceptedFacts.length > 0) {
           await slot.index.upsertAssertions(acceptedFacts);
+        }
+
+        // Persist rolling middle-ground chapter digest (unmasked locally; EgressGate masks on future egress)
+        if (input.digest?.summary && input.digest.summary.trim().length > 0) {
+          const rawSummary = input.digest.summary.trim();
+          const summaryUnmasked =
+            effectivePrivacy === "pseudonymize"
+              ? await slot.vault.unmaskText(rawSummary)
+              : rawSummary;
+          const beatsUnmasked: string[] = [];
+          for (const beat of input.digest.keyBeats ?? []) {
+            const cleanBeat = beat.trim();
+            if (!cleanBeat) continue;
+            beatsUnmasked.push(
+              effectivePrivacy === "pseudonymize"
+                ? await slot.vault.unmaskText(cleanBeat)
+                : cleanBeat,
+            );
+          }
+          derivedDigest = {
+            docId: doc.meta.docId,
+            workspaceId,
+            tick: doc.meta.tick,
+            contentHash: doc.meta.contentHash,
+            digest: summaryUnmasked,
+            keyBeats: beatsUnmasked.slice(0, 6),
+            source: "checkpoint_agent",
+            updatedAt: now,
+          };
+          await slot.index.upsertChapterDigest(derivedDigest);
         }
 
         const rawDiags: RawDiagnosticInput[] = [];
@@ -1185,13 +1840,28 @@ export class TypibookEngine {
         "你是 Typibook 的章节结算与异步质检器。",
         "1. 调用 `get_checkpoint_material` 读取本章投影段落与窄问题核查单。",
         "2. 仅提取正文中明确出现的新事实，以及确实存在问题的诊断；每条诊断的 `quote` 必须逐字摘自原文且不少于4字，严禁编造引文！",
-        "3. 调用 `submit_checkpoint_findings` 一次性合批提交结果。",
+        "3. 同时可选给出简明的中景滚动章节摘要 `digest: { summary, keyBeats }`（1-3 句摘要 + 2-4 条核心节拍），然后调用 `submit_checkpoint_findings` 一次性合批提交结果。",
       ].join("\n"),
-      userPrompt: `请对章节 ${doc.meta.docId}（${doc.meta.title}）执行合批事实提取与窄问题一致性核查，并通过 submit_checkpoint_findings 提交。`,
+      userPrompt: `请对章节 ${doc.meta.docId}（${doc.meta.title}）执行合批事实提取、窄问题一致性核查与滚动摘要提炼，并通过 submit_checkpoint_findings 提交。`,
       maxPulls: 2,
       compiledBriefSnapshot: material,
       handlers,
     });
+
+    if (!derivedDigest) {
+      const heur = synthesizeHeuristicChapterDigest(doc, acceptedFacts);
+      derivedDigest = {
+        docId: doc.meta.docId,
+        workspaceId,
+        tick: doc.meta.tick,
+        contentHash: doc.meta.contentHash,
+        digest: heur.digest,
+        keyBeats: heur.keyBeats,
+        source: "heuristic",
+        updatedAt: new Date().toISOString(),
+      };
+      await slot.index.upsertChapterDigest(derivedDigest);
+    }
 
     await slot.traceStore.saveTrace({
       traceId,
@@ -1208,11 +1878,14 @@ export class TypibookEngine {
       tokenUsage: result.tokenUsage,
     });
 
+    await this.persistSlotState(slot);
+
     return {
       acceptedFacts,
       conflictProposals,
       diagnostics: slot.diagnosticsByDoc.get(doc.meta.docId) ?? [],
       discardedHallucinations,
+      chapterDigest: derivedDigest,
       traceId,
     };
   }
@@ -1358,6 +2031,10 @@ export class TypibookEngine {
       tokenUsage: result.tokenUsage,
     });
 
+    if (leakDiagnostic) {
+      await this.persistSlotState(slot);
+    }
+
     return {
       guess: recordedGuess,
       ...(leakDiagnostic ? { diagnostic: leakDiagnostic } : {}),
@@ -1366,6 +2043,16 @@ export class TypibookEngine {
   }
 
   async dispose(): Promise<void> {
+    for (const slot of this.workspaces.values()) {
+      slot.disposed = true;
+      slot.watcher?.close();
+      slot.listeners.clear();
+    }
+    for (const slot of this.workspaces.values()) {
+      await slot.syncChain.catch(() => {
+        // Ignore in-flight sync errors during teardown
+      });
+    }
     await this.acpRuntime.dispose();
     await this.mockRuntime.dispose();
     for (const slot of this.workspaces.values()) {

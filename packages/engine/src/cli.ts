@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { GenreId } from "@typibook/contracts";
 import { discoverExampleWorkspaces, TypibookEngine } from "./engine";
 import { TypibookHttpServer } from "./server";
 
@@ -21,12 +22,68 @@ async function main(): Promise<void> {
     defaultRuntime: useMock ? "mock" : "fx",
   });
 
+  if (cmd === "init") {
+    const targetDir = args[1] && !args[1].startsWith("--") ? args[1] : parseFlag(args, "--dir");
+    if (!targetDir) {
+      console.error("Usage: typibook init <dir> [--name <name>] [--genre long-fiction|short-fiction|essay|diary]");
+      process.exit(1);
+    }
+    const genreArg = (parseFlag(args, "--genre") ?? "long-fiction") as GenreId;
+    const nameArg = parseFlag(args, "--name") ?? path.basename(path.resolve(targetDir));
+    const northStarArg = parseFlag(args, "--north-star");
+    const detail = await engine.initLocalWorkspace({
+      rootPath: targetDir,
+      name: nameArg,
+      genre: genreArg,
+      ...(northStarArg ? { northStar: northStarArg } : {}),
+    });
+    console.log(JSON.stringify(detail.summary, null, 2));
+    await engine.dispose();
+    return;
+  }
+
   const dirs = explicitWorkspace
     ? [path.resolve(explicitWorkspace)]
     : discoverExampleWorkspaces(repoRoot);
 
   for (const dir of dirs) {
-    await engine.openLocalWorkspace(dir, { useMockRuntime: useMock });
+    await engine.openLocalWorkspace(dir, {
+      useMockRuntime: useMock,
+      watchFiles: cmd === "serve",
+    });
+  }
+
+  if (cmd === "export") {
+    const wsId = parseFlag(args, "--id") ?? (await engine.listWorkspaces())[0]?.id;
+    if (!wsId) {
+      console.error("No workspaces loaded.");
+      process.exit(1);
+    }
+    const outPath = parseFlag(args, "--out");
+    const includePrivate = args.includes("--include-private");
+    const exported = await engine.exportWorkspaceMarkdown(wsId, { includePrivate });
+    if (outPath) {
+      const resolvedOut = path.resolve(outPath);
+      fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+      fs.writeFileSync(resolvedOut, exported.markdown, "utf8");
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            workspaceId: exported.workspaceId,
+            outputPath: resolvedOut,
+            documentCount: exported.documentCount,
+            totalWords: exported.totalWords,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(exported.markdown);
+    }
+    await engine.dispose();
+    return;
   }
 
   if (cmd === "status") {

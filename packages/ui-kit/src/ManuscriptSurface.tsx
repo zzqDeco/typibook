@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Award,
   Code2,
@@ -28,6 +28,7 @@ export interface ManuscriptSpanItem {
 }
 
 export interface ManuscriptSurfaceProps {
+  docKey?: string;
   title: string;
   tick?: number;
   pov?: string;
@@ -40,6 +41,8 @@ export interface ManuscriptSurfaceProps {
   selectedSpanId?: string | null;
   isWriting?: boolean;
   headerActions?: React.ReactNode;
+  externalUpdateBanner?: React.ReactNode;
+  onDirtyChange?: (isDirty: boolean) => void;
   onSelectSpan?: (spanId: string) => void;
   onSaveRawText?: (nextRawText: string) => void | Promise<void>;
   onToggleHumanLock?: (spanId: string, nextLocked: boolean) => void;
@@ -144,6 +147,7 @@ function suggestKeepPhrase(spanText: string): string {
 }
 
 export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
+  docKey,
   title,
   tick,
   pov,
@@ -156,6 +160,8 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
   selectedSpanId,
   isWriting = false,
   headerActions,
+  externalUpdateBanner,
+  onDirtyChange,
   onSelectSpan,
   onSaveRawText,
   onToggleHumanLock,
@@ -173,12 +179,55 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
   const [keepSpanId, setKeepSpanId] = useState<string | null>(null);
   const [keepPhrase, setKeepPhrase] = useState("");
   const [continuePrompt, setContinuePrompt] = useState("");
+  const prevRawRef = useRef(rawText);
+  const prevDocKeyRef = useRef(docKey);
+  const continueInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setDraftRaw(rawText);
-  }, [rawText]);
+    const docChanged = prevDocKeyRef.current !== docKey;
+    const wasClean = draftRaw === prevRawRef.current;
+    if (docChanged || wasClean) {
+      setDraftRaw(rawText);
+    }
+    prevRawRef.current = rawText;
+    prevDocKeyRef.current = docKey;
+  }, [rawText, docKey, draftRaw]);
 
   const isSourceDirty = draftRaw !== rawText;
+
+  useEffect(() => {
+    onDirtyChange?.(isSourceDirty);
+  }, [isSourceDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "k") {
+        return;
+      }
+      e.preventDefault();
+      if (viewMode === "source") {
+        setViewMode("paragraphs");
+      }
+      const selected = selectedSpanId
+        ? spans.find((s) => s.spanId === selectedSpanId)
+        : undefined;
+      if (selected && !selected.lockedByHuman && !selected.isPrivate && onPolishSpan && !isWriting) {
+        setKeepSpanId(null);
+        setPolishSpanId((prev) => {
+          if (prev === selected.spanId) return null;
+          setPolishPrompt(POLISH_PRESETS[0]);
+          return selected.spanId;
+        });
+      } else {
+        continueInputRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [viewMode, selectedSpanId, spans, onPolishSpan, isWriting]);
   const dialogueRatio = useMemo(() => computeDialogueRatio(spans), [spans]);
 
   const effectiveSync =
@@ -245,6 +294,8 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
           {headerActions}
         </div>
       </div>
+
+      {externalUpdateBanner}
 
       {viewMode === "paragraphs" ? (
         <section className="tb-manuscript-paper" aria-label="稿纸正文">
@@ -567,10 +618,11 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
 
               <div style={{ display: "flex", gap: 8 }}>
                 <input
+                  ref={continueInputRef}
                   className="tb-input"
                   value={continuePrompt}
                   onChange={(e) => setContinuePrompt(e.target.value)}
-                  placeholder="输入续写意图（例如：沿石阶转入茶寮，借一杯冷茶暗点前章旧约）..."
+                  placeholder="输入续写意图（按 ⌘K 快速唤起；例如：沿石阶转入茶寮，借一杯冷茶暗点前章旧约）..."
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && continuePrompt.trim() && !isWriting) {
                       onContinueWriting(lastSpanId, continuePrompt.trim());

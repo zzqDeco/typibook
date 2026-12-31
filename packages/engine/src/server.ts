@@ -4,7 +4,9 @@ import type {
   AcceptProposalRequest,
   AgentStreamEvent,
   CreateDocumentRequest,
+  CreateWorkspaceRequest,
   IgnoreDiagnosticRequest,
+  MountWorkspaceRequest,
   PseudonymEntry,
   ResolveConflictRequest,
   RunABCompareRequest,
@@ -14,8 +16,21 @@ import type {
   SaveDocumentRequest,
   ToggleSpanMetaRequest,
   UpdateWorkspaceSettingsRequest,
+  WorkspaceWatchEvent,
 } from "@typibook/contracts";
 import type { TypibookEngine } from "./engine";
+
+function readEngineVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dir, "../../../package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return pkg.version ?? "0.1.0";
+  } catch {
+    return "0.1.0";
+  }
+}
+
+const ENGINE_VERSION = readEngineVersion();
 
 export interface TypibookHttpServerOptions {
   engine: TypibookEngine;
@@ -47,6 +62,7 @@ export class TypibookHttpServer {
   private readonly staticDir?: string;
   private readonly corsOrigin: string;
   private server: ReturnType<typeof Bun.serve> | null = null;
+  private readonly activeSseCleanups = new Set<() => void>();
 
   constructor(options: TypibookHttpServerOptions) {
     this.engine = options.engine;
@@ -129,13 +145,23 @@ export class TypibookHttpServer {
       // Health
       if (method === "GET" && pathname === "/api/v1/health") {
         const harness = await this.engine.getHarnessStatus();
-        return this.json({ ok: true, version: "0.1.0", harness });
+        return this.json({ ok: true, version: ENGINE_VERSION, harness });
       }
 
-      // List workspaces
+      // List / Init / Mount workspaces
       if (method === "GET" && pathname === "/api/v1/workspaces") {
         const workspaces = await this.engine.listWorkspaces();
         return this.json(workspaces);
+      }
+
+      if (method === "POST" && pathname === "/api/v1/workspaces/init") {
+        const body = await this.readBody<CreateWorkspaceRequest>(req);
+        return this.json(await this.engine.initLocalWorkspace(body), 201);
+      }
+
+      if (method === "POST" && pathname === "/api/v1/workspaces/mount") {
+        const body = await this.readBody<MountWorkspaceRequest>(req);
+        return this.json(await this.engine.mountLocalWorkspace(body), 200);
       }
 
       // Workspace-scoped routes: /api/v1/workspaces/:wsId/...
@@ -146,6 +172,81 @@ export class TypibookHttpServer {
 
         if (method === "GET" && (sub === "" || sub === "/")) {
           return this.json(await this.engine.getWorkspaceDetail(wsId));
+        }
+
+        if (method === "GET" && sub === "/export") {
+          const includePrivate = url.searchParams.get("includePrivate") === "true";
+          return this.json(
+            await this.engine.exportWorkspaceMarkdown(wsId, { includePrivate }),
+          );
+        }
+
+        if (method === "GET" && sub === "/events") {
+          // Validate workspace exists before opening SSE stream
+          await this.engine.getWorkspaceDetail(wsId);
+          const encoder = new TextEncoder();
+          let cleanup = () => {};
+
+          const stream = new ReadableStream<Uint8Array>({
+            start: (controller) => {
+              let closed = false;
+              const safeEnqueue = (chunk: string) => {
+                if (closed) return;
+                try {
+                  controller.enqueue(encoder.encode(chunk));
+                } catch {
+                  cleanup();
+                }
+              };
+
+              const sendWatchEvent = (ev: WorkspaceWatchEvent) => {
+                safeEnqueue(`data: ${JSON.stringify(ev)}\n\n`);
+              };
+
+              const unsubscribe = this.engine.subscribeWorkspaceEvents(wsId, sendWatchEvent);
+              const heartbeat = setInterval(() => {
+                safeEnqueue(": keepalive\n\n");
+              }, 20_000);
+              if (typeof (heartbeat as unknown as { unref?: () => void }).unref === "function") {
+                (heartbeat as unknown as { unref: () => void }).unref();
+              }
+
+              cleanup = () => {
+                if (closed) return;
+                closed = true;
+                clearInterval(heartbeat);
+                unsubscribe();
+                this.activeSseCleanups.delete(cleanup);
+                try {
+                  controller.close();
+                } catch {
+                  // ignore double close
+                }
+              };
+
+              this.activeSseCleanups.add(cleanup);
+              req.signal.addEventListener("abort", cleanup, { once: true });
+
+              sendWatchEvent({
+                type: "connected",
+                workspaceId: wsId,
+                timestamp: Date.now(),
+              });
+            },
+            cancel: () => {
+              cleanup();
+            },
+          });
+
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+              ...this.corsHeaders(),
+            },
+          });
         }
 
         if (method === "PATCH" && sub === "/settings") {
@@ -364,6 +465,10 @@ export class TypibookHttpServer {
   }
 
   stop(): void {
+    for (const cleanup of Array.from(this.activeSseCleanups)) {
+      cleanup();
+    }
+    this.activeSseCleanups.clear();
     if (this.server) {
       this.server.stop(true);
       this.server = null;

@@ -218,4 +218,232 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
     expect(briefJson).toContain("林先生");
     expect(briefJson).toContain("北城园区");
   });
+
+  test("persists pending proposals, undo stacks, checkpoint diagnostics, and rolling digests across engine restarts", async () => {
+    const restartDir = path.join(tmpRoot, "restart-novel");
+    copyDirSync(path.join(REPO_ROOT, "examples", "jiangnan-rain-novel"), restartDir);
+    const ch3Path = path.join(restartDir, "manuscript", "003-暗潮微澜.md");
+    const originalCh3 = fs.readFileSync(ch3Path, "utf8");
+
+    // Boot Engine 1: create pending proposal + create ch4 (without frontmatter summary) + run checkpoint
+    const engine1 = new TypibookEngine({ defaultRuntime: "mock" });
+    await engine1.openLocalWorkspace(restartDir, { useMockRuntime: true });
+
+    const draft1 = await engine1.runWriterTask("jiangnan-rain-novel", {
+      docId: "003-暗潮微澜",
+      instruction: "续写一段雨夜微澜收尾",
+      mode: "insert_after",
+      runtimeOverride: "mock",
+    });
+    expect(draft1.proposal?.status).toBe("pending");
+    const propId = draft1.proposal!.id;
+
+    const ch4 = await engine1.createDocument("jiangnan-rain-novel", {
+      title: "第四章 夜雨未歇",
+      pov: "沈阙",
+      timeExpr: "次日",
+      initialBody:
+        "长街尽头的灯笼被雨风吹得摇晃，沈阙攥紧袖中半截旧信纸，在巷口停下脚步。\n\n灰衣客并未现身，只留下一只倒扣在青石台阶上的素瓷杯。",
+    });
+
+    const chk1 = await engine1.runCheckpoint("jiangnan-rain-novel", {
+      docId: ch4.meta.docId,
+      runtimeOverride: "mock",
+    });
+    expect(chk1.chapterDigest).toBeDefined();
+    expect(chk1.chapterDigest?.source).toBe("checkpoint_agent");
+
+    const snap1 = await engine1.getAsOfSnapshot("jiangnan-rain-novel", ch4.meta.tick);
+    const ch3Macro1 = snap1.macroMap.chapters.find((c) => c.docId === "003-暗潮微澜");
+    const ch4Macro1 = snap1.macroMap.chapters.find((c) => c.docId === ch4.meta.docId);
+    expect(ch3Macro1?.digestSource).toBe("frontmatter");
+    expect(ch4Macro1?.digestSource).toBe("checkpoint_agent");
+    expect(ch4Macro1?.summary).toBe(chk1.chapterDigest?.digest);
+
+    await engine1.dispose();
+
+    // Boot brand-new Engine 2 against the exact same folder
+    const engine2 = new TypibookEngine({ defaultRuntime: "mock" });
+    try {
+      await engine2.openLocalWorkspace(restartDir, { useMockRuntime: true });
+
+      // Pending proposal survived restart and can be accepted!
+      const propsAfterRestart = await engine2.listProposals("jiangnan-rain-novel");
+      expect(propsAfterRestart.some((p) => p.id === propId && p.status === "pending")).toBe(true);
+
+      // Rolling chapter digest & non-rule checkpoint diagnostics survived restart!
+      const snap2 = await engine2.getAsOfSnapshot("jiangnan-rain-novel", ch4.meta.tick);
+      const ch4Macro2 = snap2.macroMap.chapters.find((c) => c.docId === ch4.meta.docId);
+      expect(ch4Macro2?.digestSource).toBe("checkpoint_agent");
+      expect(ch4Macro2?.summary).toBe(chk1.chapterDigest?.digest);
+
+      const diags2 = await engine2.listDiagnostics("jiangnan-rain-novel", ch4.meta.docId);
+      expect(diags2.some((d) => d.layer === "soft_critic" && d.status === "active")).toBe(true);
+
+      const accepted = await engine2.acceptProposal("jiangnan-rain-novel", propId);
+      expect(accepted.proposal.status).toBe("accepted");
+      expect(accepted.canRevert).toBe(true);
+      expect(fs.readFileSync(ch3Path, "utf8")).not.toBe(originalCh3);
+    } finally {
+      await engine2.dispose();
+    }
+
+    // Boot Engine 3 and verify undo stack (`canRevertDocIds`) ALSO survived restart!
+    const engine3 = new TypibookEngine({ defaultRuntime: "mock" });
+    try {
+      const detail3 = await engine3.openLocalWorkspace(restartDir, { useMockRuntime: true });
+      expect(detail3.canRevertDocIds).toContain("003-暗潮微澜");
+
+      const rev = await engine3.revertDocument("jiangnan-rain-novel", "003-暗潮微澜");
+      expect(rev.reverted).toBe(true);
+      expect(fs.readFileSync(ch3Path, "utf8")).toBe(originalCh3);
+    } finally {
+      await engine3.dispose();
+    }
+  });
+
+  test("live-syncs external editor changes with span anchor relocation over SSE without echoing self-writes", async () => {
+    const watchDir = path.join(tmpRoot, "watch-novel");
+    copyDirSync(path.join(REPO_ROOT, "examples", "jiangnan-rain-novel"), watchDir);
+    const ch3Path = path.join(watchDir, "manuscript", "003-暗潮微澜.md");
+
+    const watchEngine = new TypibookEngine({ defaultRuntime: "mock" });
+    await watchEngine.openLocalWorkspace(watchDir, {
+      useMockRuntime: true,
+      watchFiles: true,
+      watchDebounceMs: 25,
+    });
+    const watchServer = new TypibookHttpServer({ engine: watchEngine, port: 0 });
+    const started = watchServer.start();
+    const watchClient = createTypibookClient({ baseUrl: started.url });
+
+    const abortController = new AbortController();
+    const events: Array<{
+      type: string;
+      docId?: string;
+      reconcileSummary?: { exact: number; relocated: number; disconnected: number };
+    }> = [];
+
+    let resolveConnected!: () => void;
+    const connectedReady = new Promise<void>((resolve) => {
+      resolveConnected = resolve;
+    });
+
+    let resolveExternalUpdate!: () => void;
+    const externalUpdateReady = new Promise<void>((resolve) => {
+      resolveExternalUpdate = resolve;
+    });
+
+    const subPromise = watchClient
+      .subscribeWorkspaceEvents(
+        "jiangnan-rain-novel",
+        (ev) => {
+          events.push({
+            type: ev.type,
+            docId: ev.docId,
+            reconcileSummary: ev.reconcileSummary,
+          });
+          if (ev.type === "connected") resolveConnected();
+          if (ev.type === "document_updated" && ev.docId === "003-暗潮微澜") {
+            resolveExternalUpdate();
+          }
+        },
+        abortController.signal,
+      )
+      .catch(() => {
+        // Expected on abort
+      });
+
+    try {
+      await connectedReady;
+
+      // 1. Internal save via API must NOT emit a bogus external document_updated event
+      const doc3Before = await watchClient.getDocument("jiangnan-rain-novel", "003-暗潮微澜");
+      await watchClient.saveDocument("jiangnan-rain-novel", "003-暗潮微澜", {
+        rawText: `${doc3Before.rawText}\n\n内部保存段落：雨声在檐角轻响。\n`,
+      });
+      await watchEngine.syncExternalChanges("jiangnan-rain-novel");
+      expect(events.filter((e) => e.type === "document_updated")).toHaveLength(0);
+
+      // 2. External editor (Obsidian / VS Code) prepends a new paragraph directly on disk!
+      const currentRaw = fs.readFileSync(ch3Path, "utf8");
+      const marker = "\n---\n";
+      const fmEnd = currentRaw.indexOf(marker);
+      const externalRaw =
+        fmEnd !== -1
+          ? `${currentRaw.slice(0, fmEnd + marker.length)}\n外部编辑器新增开篇段：雾气自河面悄然漫过长街。\n${currentRaw.slice(fmEnd + marker.length)}`
+          : `外部编辑器新增开篇段：雾气自河面悄然漫过长街。\n\n${currentRaw}`;
+      fs.writeFileSync(ch3Path, externalRaw, "utf8");
+
+      // Wait for watcher (with deterministic fallback trigger in case CI container delays inotify)
+      let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        await Promise.race([
+          externalUpdateReady,
+          new Promise<void>((resolve) => {
+            fallbackTimer = setTimeout(() => {
+              fallbackTimer = null;
+              void watchEngine.syncExternalChanges("jiangnan-rain-novel").then(() => resolve());
+            }, 400);
+          }),
+        ]);
+      } finally {
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+      }
+
+      const updateEv = events.find(
+        (e) => e.type === "document_updated" && e.docId === "003-暗潮微澜",
+      );
+      expect(updateEv).toBeDefined();
+      expect((updateEv?.reconcileSummary?.relocated ?? 0) + (updateEv?.reconcileSummary?.exact ?? 0)).toBeGreaterThanOrEqual(3);
+
+      const refreshedDoc = await watchClient.getDocument("jiangnan-rain-novel", "003-暗潮微澜");
+      expect(refreshedDoc.spans[0].text).toContain("外部编辑器新增开篇段");
+    } finally {
+      abortController.abort();
+      await subPromise;
+      watchServer.stop();
+      await watchEngine.dispose();
+    }
+  });
+
+  test("initializes new local workspace, mounts idempotently, and exports privacy-safe Markdown bundle", async () => {
+    const newBookDir = path.join(tmpRoot, "my-autumn-essay");
+    const created = await client.initWorkspace({
+      rootPath: newBookDir,
+      name: "秋窗随笔集",
+      genre: "essay",
+      northStar: "在日常细微处写下克制的观察。",
+      initialChapterTitle: "立秋听风",
+    });
+
+    expect(created.summary.name).toBe("秋窗随笔集");
+    expect(created.summary.genre).toBe("essay");
+    expect(created.summary.physicalRootPath).toBe(path.resolve(newBookDir));
+    expect(created.documents).toHaveLength(1);
+    expect(fs.existsSync(path.join(newBookDir, "typibook.yaml"))).toBe(true);
+    expect(fs.existsSync(path.join(newBookDir, ".gitignore"))).toBe(true);
+    expect(fs.existsSync(path.join(newBookDir, "canon", "north-star.md"))).toBe(true);
+    expect(fs.existsSync(path.join(newBookDir, "manuscript", "001-立秋听风.md"))).toBe(true);
+
+    // Mounting the same directory is idempotent
+    const mountedAgain = await client.mountWorkspace({ rootPath: newBookDir });
+    expect(mountedAgain.summary.id).toBe(created.summary.id);
+
+    // Privacy-safe Markdown export strips <!-- private --> spans by default on winter-notes diary
+    const cleanExport = await client.exportWorkspace("winter-notes-collection");
+    expect(cleanExport.format).toBe("markdown_bundle");
+    expect(cleanExport.documentCount).toBe(2);
+    expect(cleanExport.markdown).toContain("# 冬日书简");
+    expect(cleanExport.markdown).not.toContain("体检报告");
+
+    // Explicit includePrivate: true retains private spans when requested
+    const fullExport = await client.exportWorkspace("winter-notes-collection", {
+      includePrivate: true,
+    });
+    expect(fullExport.markdown).toContain("体检报告");
+  });
 });

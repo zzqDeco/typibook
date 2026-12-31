@@ -15,6 +15,7 @@ import type {
   DocumentMeta,
   FoldedSymbolState,
   KnowingLevel,
+  WorkspaceWatchEvent,
 } from "@typibook/contracts";
 import {
   ArcTrajectoryCard,
@@ -30,6 +31,7 @@ export interface MacroSandboxSceneProps {
   client: TypibookClient;
   workspaceId: string;
   documents: DocumentMeta[];
+  lastWatchEvent?: WorkspaceWatchEvent | null;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
 }
 
@@ -44,6 +46,7 @@ export const MacroSandboxScene: React.FC<MacroSandboxSceneProps> = ({
   client,
   workspaceId,
   documents,
+  lastWatchEvent,
   onNotify,
 }) => {
   const maxTick = useMemo(() => {
@@ -84,7 +87,7 @@ export const MacroSandboxScene: React.FC<MacroSandboxSceneProps> = ({
 
   useEffect(() => {
     void fetchSnapshot(asOfTick);
-  }, [asOfTick, fetchSnapshot]);
+  }, [asOfTick, fetchSnapshot, lastWatchEvent]);
 
   const stateBySymbolId = useMemo(() => {
     const map = new Map<string, FoldedSymbolState>();
@@ -287,6 +290,83 @@ export const MacroSandboxScene: React.FC<MacroSandboxSceneProps> = ({
               selectedTick={asOfTick}
               onSelectChapter={(ch) => setAsOfTick(ch.tick)}
             />
+          </Card>
+
+          {/* Rolling Chapter Digests (Mid-ground Memory) */}
+          <Card
+            title={`中景滚动章节摘要 (Rolling Chapter Digests · As-Of T${snapshot?.asOfTick})`}
+            subtitle="优先级：作者手写 Frontmatter 摘要 > 结算代理派生摘要 > 确定性多节拍启发摘要（严格隔离未来章）"
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {macroMap.chapters.map((ch) => (
+                <div
+                  key={ch.docId}
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: "var(--tb-radius-sm)",
+                    background: "var(--tb-bg-subtle)",
+                    border: "1px solid var(--tb-border)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <strong style={{ fontFamily: "var(--tb-font-serif)", fontSize: 14 }}>
+                      第 {ch.tick} 章 · {ch.title}
+                    </strong>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Badge
+                        tone={
+                          ch.digestSource === "frontmatter"
+                            ? "gold"
+                            : ch.digestSource === "checkpoint_agent"
+                              ? "success"
+                              : "neutral"
+                        }
+                        size="sm"
+                      >
+                        {ch.digestSource === "frontmatter"
+                          ? "人工摘要"
+                          : ch.digestSource === "checkpoint_agent"
+                            ? "结算派生"
+                            : "启发提炼"}
+                      </Badge>
+                      <Badge tone="neutral" size="sm">
+                        {ch.wordCount} 字
+                      </Badge>
+                    </div>
+                  </div>
+                  <p
+                    style={{
+                      margin: 0,
+                      fontSize: 13,
+                      lineHeight: 1.7,
+                      color: "var(--tb-ink-secondary)",
+                    }}
+                  >
+                    {ch.summary}
+                  </p>
+                  {ch.keyBeats && ch.keyBeats.length > 0 ? (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {ch.keyBeats.map((beat, idx) => (
+                        <Badge key={`${ch.docId}-beat-${idx}`} tone="neutral" size="sm">
+                          {beat}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              ))}
+            </div>
           </Card>
 
           {/* Arc Trajectories Grid */}

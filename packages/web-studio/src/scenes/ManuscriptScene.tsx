@@ -23,6 +23,7 @@ import type {
   PrivacyPolicy,
   Proposal,
   RunCheckpointResponse,
+  WorkspaceWatchEvent,
 } from "@typibook/contracts";
 import {
   Badge,
@@ -46,6 +47,8 @@ export interface ManuscriptSceneProps {
   client: TypibookClient;
   workspaceId: string;
   documents: DocumentMeta[];
+  canRevertDocIds?: string[];
+  lastWatchEvent?: WorkspaceWatchEvent | null;
   runtimeChoice: RuntimeChoice;
   enableBlindReader: boolean;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
@@ -57,6 +60,8 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
   client,
   workspaceId,
   documents,
+  canRevertDocIds,
+  lastWatchEvent,
   runtimeChoice,
   enableBlindReader,
   onNotify,
@@ -69,6 +74,9 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
   const [syncStatus, setSyncStatus] = useState<
     "synced" | "dirty" | "saving" | "external_synced"
   >("synced");
+  const [isEditorDirty, setIsEditorDirty] = useState(false);
+  const [pendingExternalEvent, setPendingExternalEvent] =
+    useState<WorkspaceWatchEvent | null>(null);
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
 
   const [proposals, setProposals] = useState<Proposal[]>([]);
@@ -151,9 +159,47 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
       setLastCheckpoint(null);
       setLastBlindGuess(null);
       setStreamEvents([]);
+      setPendingExternalEvent(null);
       void loadDocumentAndSidecars(activeDocId);
     }
   }, [activeDocId, loadDocumentAndSidecars]);
+
+  useEffect(() => {
+    setCanRevert(Boolean(activeDocId && canRevertDocIds?.includes(activeDocId)));
+  }, [activeDocId, canRevertDocIds]);
+
+  // React to live external file-watcher events without clobbering unsaved editor edits
+  useEffect(() => {
+    if (!lastWatchEvent || lastWatchEvent.workspaceId !== workspaceId) {
+      return;
+    }
+    if (!activeDocId) {
+      return;
+    }
+    if (
+      lastWatchEvent.type === "document_updated" &&
+      lastWatchEvent.docId === activeDocId
+    ) {
+      if (isEditorDirty) {
+        setPendingExternalEvent(lastWatchEvent);
+        onNotify(
+          "info",
+          "检测到外部编辑器已修改当前稿件，已保护未保存草稿；可点击稿纸顶部按钮加载外部最新版。",
+        );
+        return;
+      }
+      void loadDocumentAndSidecars(activeDocId, true);
+      const rs = lastWatchEvent.reconcileSummary;
+      onNotify(
+        "info",
+        rs
+          ? `已热同步外部修改（锚点对账：精确 ${rs.exact} · 位移 ${rs.relocated} · 断开 ${rs.disconnected}）。`
+          : "已热同步外部编辑器修改。",
+      );
+    } else if (lastWatchEvent.type === "canon_updated") {
+      void loadDocumentAndSidecars(activeDocId, true);
+    }
+  }, [lastWatchEvent, workspaceId, activeDocId, isEditorDirty, loadDocumentAndSidecars, onNotify]);
 
   const docPendingProposals = useMemo(
     () =>
@@ -295,11 +341,16 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
       setProposals(refreshedProposals);
       await onWorkspaceMutated();
 
+      const streamErr = result.events.find(
+        (e): e is Extract<AgentStreamEvent, { type: "error" }> => e.type === "error",
+      );
       if (result.proposals.length > 0) {
         onNotify(
           "success",
           `已生成 ${result.proposals.length} 份受检提案，请审阅分句对比。`,
         );
+      } else if (streamErr) {
+        onNotify("error", `执笔代理返回错误：${streamErr.message}`);
       } else {
         onNotify("info", "执笔会话已结束，请检查右侧或追踪视图。");
       }
@@ -730,6 +781,7 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
           />
         ) : doc ? (
           <ManuscriptSurface
+            docKey={doc.meta.docId}
             title={doc.meta.title}
             tick={doc.meta.tick}
             pov={doc.meta.frontmatter.pov}
@@ -740,6 +792,49 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
             syncStatus={syncStatus}
             selectedSpanId={selectedSpanId}
             isWriting={isWriting}
+            onDirtyChange={setIsEditorDirty}
+            externalUpdateBanner={
+              pendingExternalEvent ? (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "10px 14px",
+                    borderRadius: "var(--tb-radius-md)",
+                    border: "1px solid var(--tb-warning)",
+                    background: "var(--tb-warning-soft)",
+                    color: "var(--tb-warning)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <span>
+                    外部编辑器已更新该稿件（当前源码区有未保存修改，已自动保护未覆盖）。
+                  </span>
+                  <div style={{ display: "inline-flex", gap: 6 }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setPendingExternalEvent(null);
+                        setIsEditorDirty(false);
+                        void loadDocumentAndSidecars(doc.meta.docId, true);
+                      }}
+                    >
+                      加载外部最新稿
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setPendingExternalEvent(null)}
+                    >
+                      忽略
+                    </Button>
+                  </div>
+                </div>
+              ) : null
+            }
             spans={doc.spans.map((s) => ({
               spanId: s.spanId,
               index: s.index,
@@ -942,6 +1037,34 @@ export const ManuscriptScene: React.FC<ManuscriptSceneProps> = ({
                   拦截幻觉引用 {lastCheckpoint.discardedHallucinations}
                 </Badge>
               </div>
+              {lastCheckpoint.chapterDigest ? (
+                <div
+                  style={{
+                    marginTop: 4,
+                    padding: "8px 10px",
+                    borderRadius: "var(--tb-radius-sm)",
+                    background: "var(--tb-bg-paper)",
+                    border: "1px solid var(--tb-border)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                    <span style={{ fontWeight: 600, color: "var(--tb-ink-primary)" }}>
+                      滚动中景摘要已落库
+                    </span>
+                    <Badge tone="accent" size="sm">
+                      {lastCheckpoint.chapterDigest.source === "checkpoint_agent"
+                        ? "结算派生"
+                        : "启发提炼"}
+                    </Badge>
+                  </div>
+                  <p style={{ margin: 0, color: "var(--tb-ink-secondary)", lineHeight: 1.6 }}>
+                    {lastCheckpoint.chapterDigest.digest}
+                  </p>
+                </div>
+              ) : null}
             </div>
           </Card>
         ) : null}

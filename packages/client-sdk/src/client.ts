@@ -6,10 +6,13 @@ import type {
   AsOfSnapshotResponse,
   ContextTraceSnapshot,
   CreateDocumentRequest,
+  CreateWorkspaceRequest,
   Diagnostic,
   EngineHealthResponse,
+  ExportWorkspaceResponse,
   IgnoreDiagnosticRequest,
   LedgerOverviewResponse,
+  MountWorkspaceRequest,
   ParsedDocument,
   Proposal,
   PseudonymEntry,
@@ -27,6 +30,7 @@ import type {
   WorkspaceConfig,
   WorkspaceDetailResponse,
   WorkspaceSummary,
+  WorkspaceWatchEvent,
 } from "@typibook/contracts";
 
 export interface TypibookClientOptions {
@@ -66,7 +70,18 @@ export class TypibookApiError extends Error {
 export interface TypibookClient {
   getHealth(): Promise<EngineHealthResponse>;
   listWorkspaces(): Promise<WorkspaceSummary[]>;
+  initWorkspace(req: CreateWorkspaceRequest): Promise<WorkspaceDetailResponse>;
+  mountWorkspace(req: MountWorkspaceRequest): Promise<WorkspaceDetailResponse>;
   getWorkspace(wsId: string): Promise<WorkspaceDetailResponse>;
+  exportWorkspace(
+    wsId: string,
+    opts?: { includePrivate?: boolean },
+  ): Promise<ExportWorkspaceResponse>;
+  subscribeWorkspaceEvents(
+    wsId: string,
+    onEvent: (event: WorkspaceWatchEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void>;
   updateSettings(
     wsId: string,
     req: UpdateWorkspaceSettingsRequest,
@@ -284,11 +299,121 @@ export function createTypibookClient(
       return unwrapArray<WorkspaceSummary>(data, "workspaces");
     },
 
+    async initWorkspace(req: CreateWorkspaceRequest): Promise<WorkspaceDetailResponse> {
+      return requestJson<WorkspaceDetailResponse>("POST", "/api/v1/workspaces/init", {
+        body: req,
+      });
+    },
+
+    async mountWorkspace(req: MountWorkspaceRequest): Promise<WorkspaceDetailResponse> {
+      return requestJson<WorkspaceDetailResponse>("POST", "/api/v1/workspaces/mount", {
+        body: req,
+      });
+    },
+
     async getWorkspace(wsId: string): Promise<WorkspaceDetailResponse> {
       return requestJson<WorkspaceDetailResponse>(
         "GET",
         `/api/v1/workspaces/${encodeSegment(wsId)}`,
       );
+    },
+
+    async exportWorkspace(
+      wsId: string,
+      opts?: { includePrivate?: boolean },
+    ): Promise<ExportWorkspaceResponse> {
+      return requestJson<ExportWorkspaceResponse>(
+        "GET",
+        `/api/v1/workspaces/${encodeSegment(wsId)}/export`,
+        {
+          query: opts?.includePrivate ? { includePrivate: "true" } : undefined,
+        },
+      );
+    },
+
+    async subscribeWorkspaceEvents(
+      wsId: string,
+      onEvent: (event: WorkspaceWatchEvent) => void,
+      signal?: AbortSignal,
+    ): Promise<void> {
+      const url = buildUrl(`/api/v1/workspaces/${encodeSegment(wsId)}/events`);
+      const response = await fetchFn(url, {
+        method: "GET",
+        headers: {
+          Accept: "text/event-stream",
+          ...defaultHeaders,
+        },
+        signal,
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new TypibookApiError(
+          errText || `HTTP ${response.status} Failed to subscribe workspace events`,
+          response.status,
+          url,
+          errText,
+        );
+      }
+
+      const emitBlock = (block: string) => {
+        const lines = block.split(/\r?\n/);
+        const dataLines: string[] = [];
+        for (const rawLine of lines) {
+          if (!rawLine || rawLine.startsWith(":")) continue;
+          if (rawLine.startsWith("data:")) {
+            const value = rawLine.slice(5);
+            dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+          }
+        }
+        if (dataLines.length === 0) return;
+        const joined = dataLines.join("\n").trim();
+        if (!joined || joined === "[DONE]") return;
+        try {
+          const parsed = JSON.parse(joined) as WorkspaceWatchEvent;
+          if (parsed && typeof parsed === "object" && typeof parsed.type === "string") {
+            onEvent(parsed);
+          }
+        } catch {
+          // ignore malformed SSE frame
+        }
+      };
+
+      const processBuffer = (buf: string, flushAll: boolean): string => {
+        const normalized = buf.replace(/\r\n/g, "\n");
+        const parts = normalized.split("\n\n");
+        const remainder = flushAll ? "" : (parts.pop() ?? "");
+        for (const block of parts) {
+          if (!block.trim()) continue;
+          emitBlock(block);
+        }
+        return remainder;
+      };
+
+      if (!response.body) {
+        const fullText = await response.text();
+        processBuffer(fullText, true);
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            processBuffer(buffer, true);
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          buffer = processBuffer(buffer, false);
+        }
+      } finally {
+        reader.releaseLock();
+      }
     },
 
     async updateSettings(
