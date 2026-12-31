@@ -147,10 +147,18 @@ export async function sanitizeMacroMapForView(params: {
 
   const chapters = [];
   for (const ch of macroMap.chapters) {
+    let projectedBeats: string[] | undefined;
+    if (ch.keyBeats && ch.keyBeats.length > 0) {
+      projectedBeats = [];
+      for (const beat of ch.keyBeats) {
+        projectedBeats.push(await proj(beat, "章节节拍"));
+      }
+    }
     chapters.push({
       ...ch,
       title: await proj(ch.title, "章节标题"),
       summary: await proj(ch.summary, "章节摘要"),
+      ...(projectedBeats ? { keyBeats: projectedBeats } : {}),
     });
   }
 

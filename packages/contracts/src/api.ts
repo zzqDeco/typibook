@@ -1,6 +1,7 @@
 import type {
   BiTemporalAssertion,
   BlindReaderGuess,
+  ChapterDigest,
   CompiledWorkspace,
   ContextTraceSnapshot,
   DecisionRecord,
@@ -86,6 +87,7 @@ export interface RunCheckpointResponse {
   conflictProposals: Proposal[];
   diagnostics: Diagnostic[];
   discardedHallucinations: number;
+  chapterDigest?: ChapterDigest;
   traceId: string;
 }
 
@@ -127,6 +129,35 @@ export interface WorkspaceDetailResponse {
   config: WorkspaceConfig;
   genrePack: GenrePackManifest;
   documents: DocumentMeta[];
+  canRevertDocIds?: string[];
+}
+
+export interface CreateWorkspaceRequest {
+  rootPath: string;
+  id?: string;
+  name: string;
+  genre: GenreId;
+  privacy?: PrivacyPolicy;
+  transparencyMode?: TransparencyMode;
+  northStar?: string;
+  initialChapterTitle?: string;
+}
+
+export interface MountWorkspaceRequest {
+  rootPath: string;
+  workspaceId?: string;
+  useMockRuntime?: boolean;
+}
+
+export interface ExportWorkspaceResponse {
+  workspaceId: string;
+  name: string;
+  filename: string;
+  format: "markdown_bundle";
+  markdown: string;
+  documentCount: number;
+  totalWords: number;
+  exportedAt: string;
 }
 
 export interface AsOfSnapshotResponse {

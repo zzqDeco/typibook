@@ -2,6 +2,8 @@ import type {
   BiTemporalAssertion,
   HardGateReport,
   ParsedDocument,
+  PersistedProposalTarget,
+  PersistedUndoEntry,
   Proposal,
   Span,
   SpanPatchHunk,
@@ -498,5 +500,56 @@ export class ProposalManager {
   canRevert(docId: string): boolean {
     const stack = this.undoStacks.get(docId);
     return stack !== undefined && stack.length > 0;
+  }
+
+  listRevertableDocIds(): string[] {
+    const out: string[] = [];
+    for (const [docId, stack] of this.undoStacks.entries()) {
+      if (stack.length > 0) {
+        out.push(docId);
+      }
+    }
+    return out.sort();
+  }
+
+  exportState(): {
+    proposals: Proposal[];
+    docTargets: PersistedProposalTarget[];
+    undoStacks: PersistedUndoEntry[];
+  } {
+    const proposals = Array.from(this.proposals.values()).map((p) => structuredClone(p));
+    const docTargets: PersistedProposalTarget[] = [];
+    for (const [proposalId, target] of this.docTargets.entries()) {
+      docTargets.push({ proposalId, path: target.path, tick: target.tick });
+    }
+    const undoStacks: PersistedUndoEntry[] = [];
+    for (const entries of this.undoStacks.values()) {
+      for (const entry of entries) {
+        undoStacks.push({ ...entry });
+      }
+    }
+    return { proposals, docTargets, undoStacks };
+  }
+
+  hydrateState(state: {
+    proposals?: Proposal[];
+    docTargets?: PersistedProposalTarget[];
+    undoStacks?: PersistedUndoEntry[];
+  }): void {
+    this.proposals.clear();
+    this.docTargets.clear();
+    this.undoStacks.clear();
+
+    for (const proposal of state.proposals ?? []) {
+      this.proposals.set(proposal.id, structuredClone(proposal));
+    }
+    for (const target of state.docTargets ?? []) {
+      this.docTargets.set(target.proposalId, { path: target.path, tick: target.tick });
+    }
+    for (const entry of state.undoStacks ?? []) {
+      const stack = this.undoStacks.get(entry.docId) ?? [];
+      stack.push({ ...entry });
+      this.undoStacks.set(entry.docId, stack);
+    }
   }
 }

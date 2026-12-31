@@ -1,6 +1,7 @@
 import type {
   ArcTrajectory,
   BiTemporalAssertion,
+  ChapterDigest,
   DormantMotif,
   FoldedSymbolState,
   KnowingLevel,
@@ -319,14 +320,68 @@ function inferNarrativePhase(
   return "accumulate";
 }
 
-function extractFirstPublicSentence(doc: ParsedDocument): string {
-  const firstPublicSpan = doc.spans.find((s) => !s.isPrivate && s.text.trim().length > 0);
-  const source = firstPublicSpan?.text.trim() ?? "";
-  if (!source) return doc.meta.title || doc.meta.docId;
+function extractSentenceFromText(source: string, maxLen = 90): string {
+  const trimmed = source.trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/^[^。！？!?\n]+[。！？!?]?/);
+  const sentence = (match ? match[0] : trimmed).trim();
+  return sentence.length > maxLen ? `${sentence.slice(0, maxLen - 3)}...` : sentence;
+}
 
-  const match = source.match(/^[^。！？!?\n]+[。！？!?]?/);
-  const sentence = (match ? match[0] : source).trim();
-  return sentence.length > 90 ? `${sentence.slice(0, 87)}...` : sentence;
+/**
+ * Deterministically synthesizes a middle-ground rolling chapter digest strictly from
+ * non-private spans and same-tick active assertions (0% private block leakage).
+ */
+export function synthesizeHeuristicChapterDigest(
+  doc: ParsedDocument,
+  assertions: BiTemporalAssertion[] = [],
+): { digest: string; keyBeats: string[] } {
+  const publicSpans = doc.spans.filter((s) => !s.isPrivate && s.text.trim().length > 0);
+  if (publicSpans.length === 0) {
+    const fallback = doc.meta.title || doc.meta.docId;
+    return { digest: fallback, keyBeats: [] };
+  }
+
+  const opening = extractSentenceFromText(publicSpans[0].text, 90);
+  const keyBeats: string[] = [];
+  if (opening) keyBeats.push(opening);
+
+  if (publicSpans.length >= 3) {
+    const mid = extractSentenceFromText(
+      publicSpans[Math.floor(publicSpans.length / 2)].text,
+      70,
+    );
+    if (mid && !keyBeats.includes(mid)) {
+      keyBeats.push(mid);
+    }
+  }
+
+  if (publicSpans.length >= 2) {
+    const closing = extractSentenceFromText(
+      publicSpans[publicSpans.length - 1].text,
+      70,
+    );
+    if (closing && !keyBeats.includes(closing)) {
+      keyBeats.push(closing);
+    }
+  }
+
+  const tickAssertions = assertions
+    .filter((a) => a.tick === doc.meta.tick && a.status === "active")
+    .sort(compareAssertionsChronologically)
+    .slice(0, 3);
+
+  for (const a of tickAssertions) {
+    const val = formatValueBrief(a.value);
+    const beat = val ? `${a.predicate}：${val}` : a.predicate;
+    if (beat && !keyBeats.includes(beat) && keyBeats.length < 4) {
+      keyBeats.push(beat);
+    }
+  }
+
+  const joined = keyBeats.slice(0, 3).join(" ");
+  const digest = joined.length > 220 ? `${joined.slice(0, 217)}...` : joined || opening;
+  return { digest, keyBeats: keyBeats.slice(0, 4) };
 }
 
 function buildPhaseAdvice(chapters: MacroChapterNode[]): string {
@@ -552,8 +607,9 @@ export function buildMacroMap(params: {
   docs: ParsedDocument[];
   symbols: SymbolNode[];
   assertions: BiTemporalAssertion[];
+  digests?: ChapterDigest[];
 }): MacroMap {
-  const { workspaceId, asOfTick, northStar, docs, symbols, assertions } = params;
+  const { workspaceId, asOfTick, northStar, docs, symbols, assertions, digests } = params;
 
   const visibleDocs = docs
     .filter((d) => d.meta.tick <= asOfTick)
@@ -562,6 +618,13 @@ export function buildMacroMap(params: {
   const visibleAssertions = assertions.filter(
     (a) => a.tick <= asOfTick && a.status === "active",
   );
+
+  const digestByDocId = new Map<string, ChapterDigest>();
+  for (const d of digests ?? []) {
+    if (d.tick <= asOfTick) {
+      digestByDocId.set(d.docId, d);
+    }
+  }
 
   const chapters: MacroChapterNode[] = [];
   let prevPhase: NarrativePhase | undefined;
@@ -573,16 +636,37 @@ export function buildMacroMap(params: {
         ? fm.tension
         : estimateTensionHeuristic(doc);
     const phase: NarrativePhase = fm.phase ?? inferNarrativePhase(tensionScore, prevPhase);
-    const summary =
-      fm.summary && fm.summary.trim().length > 0
-        ? fm.summary.trim()
-        : extractFirstPublicSentence(doc);
+
+    let summary: string;
+    let digestSource: "frontmatter" | "checkpoint_agent" | "heuristic";
+    let keyBeats: string[] | undefined;
+
+    if (fm.summary && fm.summary.trim().length > 0) {
+      summary = fm.summary.trim();
+      digestSource = "frontmatter";
+      const stored = digestByDocId.get(doc.meta.docId);
+      if (stored && stored.keyBeats.length > 0) {
+        keyBeats = stored.keyBeats;
+      }
+    } else if (digestByDocId.has(doc.meta.docId)) {
+      const stored = digestByDocId.get(doc.meta.docId)!;
+      summary = stored.digest;
+      digestSource = stored.source;
+      keyBeats = stored.keyBeats;
+    } else {
+      const synthesized = synthesizeHeuristicChapterDigest(doc, visibleAssertions);
+      summary = synthesized.digest;
+      digestSource = "heuristic";
+      keyBeats = synthesized.keyBeats;
+    }
 
     chapters.push({
       docId: doc.meta.docId,
       title: doc.meta.title,
       tick: doc.meta.tick,
       summary,
+      digestSource,
+      ...(keyBeats && keyBeats.length > 0 ? { keyBeats } : {}),
       wordCount: doc.meta.wordCount,
       tensionScore,
       phase,

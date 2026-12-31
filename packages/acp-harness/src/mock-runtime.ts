@@ -412,6 +412,26 @@ export class MockAgentRuntimeAdapter implements AgentRuntimePort {
       }
     }
 
+    let digest: { summary: string; keyBeats: string[] } | undefined;
+    if (material && material.spans.length > 0) {
+      const publicSpans = material.spans.filter(
+        (s) => s.text.trim().length > 0 && !s.text.startsWith("[Span "),
+      );
+      const beats: string[] = [];
+      for (const sp of publicSpans.slice(0, 3)) {
+        const beat = pickVerbatimQuote(sp.text, 55);
+        if (beat && !beats.includes(beat)) {
+          beats.push(beat);
+        }
+      }
+      if (beats.length > 0) {
+        digest = {
+          summary: beats.join(" "),
+          keyBeats: beats,
+        };
+      }
+    }
+
     let summaryText = "No checkpoint findings submitted.";
     if (request.handlers.submitCheckpointFindings) {
       emit?.({
@@ -423,6 +443,7 @@ export class MockAgentRuntimeAdapter implements AgentRuntimePort {
       const result = await request.handlers.submitCheckpointFindings({
         assertions,
         diagnostics,
+        ...(digest ? { digest } : {}),
       });
       submittedViaMcp = result.accepted;
       summaryText = `Submitted checkpoint findings (${result.acceptedFacts} facts, ${result.verifiedDiagnostics} verified diagnostics).`;

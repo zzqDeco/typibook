@@ -258,11 +258,34 @@ export const SearchHitSchema = Type.Object({
 });
 export type SearchHit = Static<typeof SearchHitSchema>;
 
+export const ChapterDigestSchema = Type.Object({
+  docId: Type.String(),
+  workspaceId: Type.String(),
+  tick: Type.Number(),
+  contentHash: Type.String(),
+  digest: Type.String(),
+  keyBeats: Type.Array(Type.String()),
+  source: Type.Union([
+    Type.Literal("checkpoint_agent"),
+    Type.Literal("heuristic"),
+  ]),
+  updatedAt: Type.String(),
+});
+export type ChapterDigest = Static<typeof ChapterDigestSchema>;
+
 export const MacroChapterNodeSchema = Type.Object({
   docId: Type.String(),
   title: Type.String(),
   tick: Type.Number(),
   summary: Type.String(),
+  digestSource: Type.Optional(
+    Type.Union([
+      Type.Literal("frontmatter"),
+      Type.Literal("checkpoint_agent"),
+      Type.Literal("heuristic"),
+    ]),
+  ),
+  keyBeats: Type.Optional(Type.Array(Type.String())),
   wordCount: Type.Number(),
   tensionScore: Type.Number(),
   phase: NarrativePhaseSchema,
@@ -584,6 +607,7 @@ export const WorkspaceSummarySchema = Type.Object({
   pendingProposals: Type.Number(),
   activeDiagnostics: Type.Number(),
   storageKind: Type.Union([Type.Literal("local_fs"), Type.Literal("memory")]),
+  physicalRootPath: Type.Optional(Type.String()),
 });
 export type WorkspaceSummary = Static<typeof WorkspaceSummarySchema>;
 
@@ -604,3 +628,22 @@ export const HarnessStatusSchema = Type.Object({
   availableModels: Type.Array(Type.String()),
 });
 export type HarnessStatus = Static<typeof HarnessStatusSchema>;
+
+export interface WorkspaceWatchEvent {
+  type:
+    | "connected"
+    | "document_updated"
+    | "document_created"
+    | "document_deleted"
+    | "canon_updated"
+    | "config_updated";
+  workspaceId: string;
+  docId?: string;
+  relativePath?: string;
+  reconcileSummary?: {
+    exact: number;
+    relocated: number;
+    disconnected: number;
+  };
+  timestamp: number;
+}

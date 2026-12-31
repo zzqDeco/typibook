@@ -632,4 +632,62 @@ describe("ProposalManager", () => {
     expect(conflicts[1].conflictDetail?.existingAssertion.id).toBe("a_override_2");
     expect(conflicts[1].conflictDetail?.incomingAssertion.id).toBe("inc_2");
   });
+
+  it("exports and hydrates pending proposals, docTargets, and undoStacks across restarts", async () => {
+    const rawV0 = [
+      "---",
+      "title: 持久化测试",
+      "---",
+      "",
+      "第一段：雨滴落在青瓦上。",
+      "",
+      "第二段：灯芯微微一跳。",
+    ].join("\n");
+
+    const storage = createMemoryStorage({ "chapters/ch01.md": rawV0 });
+    const pm1 = new ProposalManager({ storage });
+    const doc0 = parseDocument("ch01", "chapters/ch01.md", rawV0, 1);
+
+    const hunk = buildSpanPatchHunk({
+      hunkId: "hunk_persist",
+      span: doc0.spans[0],
+      mode: "replace",
+      newText: "第一段：细雨敲在湿冷的青瓦上，声音绵密。",
+    });
+    const prop = pm1.createProseProposal({
+      doc: doc0,
+      hunks: [hunk],
+      title: "跨重启保留提案",
+      agentId: "writer",
+      traceId: "tr_persist",
+      hardGateReport: runDeterministicHardGate(hunk.newText),
+    });
+
+    const exportedPending = pm1.exportState();
+    expect(exportedPending.proposals).toHaveLength(1);
+    expect(exportedPending.docTargets).toHaveLength(1);
+
+    // Hydrate into a fresh ProposalManager simulating process restart
+    const pm2 = new ProposalManager({ storage });
+    pm2.hydrateState(exportedPending);
+    expect(pm2.getProposal(prop.id)?.status).toBe("pending");
+    expect(pm2.listRevertableDocIds()).toEqual([]);
+
+    // Accept on pm2, export again, then revert on pm3!
+    const accepted = await pm2.acceptProposal(prop.id);
+    expect(accepted.proposal.status).toBe("accepted");
+    expect(accepted.canRevert).toBe(true);
+    expect(pm2.listRevertableDocIds()).toEqual(["ch01"]);
+
+    const pm3 = new ProposalManager({ storage });
+    pm3.hydrateState(pm2.exportState());
+    expect(pm3.canRevert("ch01")).toBe(true);
+    expect(pm3.listRevertableDocIds()).toEqual(["ch01"]);
+
+    const reverted = await pm3.revertLastAccept("ch01", "chapters/ch01.md", 1);
+    expect(reverted).not.toBeNull();
+    expect(await storage.readManuscript("chapters/ch01.md")).toBe(rawV0);
+    expect(pm3.getProposal(prop.id)?.status).toBe("reverted");
+    expect(pm3.listRevertableDocIds()).toEqual([]);
+  });
 });
