@@ -8,6 +8,8 @@ import type {
   PseudonymEntry,
   TraceStorePort,
   WorkspaceConfig,
+  WorkspaceStateCachePort,
+  WorkspaceStateSnapshot,
   WorkspaceStoragePort,
 } from "@typibook/contracts";
 import { createFxRoleConfig } from "@typibook/acp-harness";
@@ -261,6 +263,66 @@ export class LocalFileTraceStore implements TraceStorePort {
       return JSON.parse(fs.readFileSync(file, "utf8")) as ContextTraceSnapshot;
     } catch {
       return null;
+    }
+  }
+}
+
+/**
+ * Derived session state cache persisted atomically under `.typibook/cache/session-state.json`
+ * (gitignored). Preserves pending proposals, undo stacks, non-rule diagnostics, and rolling
+ * chapter digests across process restarts while remaining 100% safely deletable.
+ */
+export class LocalFileStateCache implements WorkspaceStateCachePort {
+  private readonly statePath: string;
+
+  constructor(workspaceRootDir: string) {
+    this.statePath = path.join(
+      path.resolve(workspaceRootDir),
+      ".typibook",
+      "cache",
+      "session-state.json",
+    );
+  }
+
+  async loadState(): Promise<WorkspaceStateSnapshot | null> {
+    if (!fs.existsSync(this.statePath)) return null;
+    try {
+      const parsed = JSON.parse(
+        fs.readFileSync(this.statePath, "utf8"),
+      ) as Partial<WorkspaceStateSnapshot>;
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.proposals)) {
+        return null;
+      }
+      return {
+        version: 1,
+        workspaceId: parsed.workspaceId ?? "",
+        updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+        proposals: parsed.proposals,
+        docTargets: Array.isArray(parsed.docTargets) ? parsed.docTargets : [],
+        undoStacks: Array.isArray(parsed.undoStacks) ? parsed.undoStacks : [],
+        nonRuleDiagnostics: Array.isArray(parsed.nonRuleDiagnostics)
+          ? parsed.nonRuleDiagnostics
+          : [],
+        chapterDigests: Array.isArray(parsed.chapterDigests) ? parsed.chapterDigests : [],
+        extractedAssertions: Array.isArray(parsed.extractedAssertions)
+          ? parsed.extractedAssertions
+          : [],
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async saveState(snapshot: WorkspaceStateSnapshot): Promise<void> {
+    fs.mkdirSync(path.dirname(this.statePath), { recursive: true });
+    const tmpPath = `${this.statePath}.typibook.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), "utf8");
+    fs.renameSync(tmpPath, this.statePath);
+  }
+
+  async clearState(): Promise<void> {
+    if (fs.existsSync(this.statePath)) {
+      fs.rmSync(this.statePath, { force: true });
     }
   }
 }

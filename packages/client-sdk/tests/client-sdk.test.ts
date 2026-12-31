@@ -271,4 +271,95 @@ describe("@typibook/client-sdk", () => {
     const ev = parseSseBlock('data: {"type":"status","message":"ok","timestamp":10}');
     expect(ev).toEqual({ type: "status", message: "ok", timestamp: 10 });
   });
+
+  test("supports initWorkspace, mountWorkspace, exportWorkspace, and subscribeWorkspaceEvents SSE", async () => {
+    const calls: string[] = [];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push(`${method} ${url}`);
+
+      if (url.endsWith("/api/v1/workspaces/init")) {
+        return createJsonResponse({
+          summary: { id: "new-book", name: "新书" },
+          config: { id: "new-book", name: "新书" },
+          genrePack: { id: "long-fiction" },
+          documents: [],
+        });
+      }
+      if (url.endsWith("/api/v1/workspaces/mount")) {
+        return createJsonResponse({
+          summary: { id: "mounted-book", name: "挂载书" },
+          config: { id: "mounted-book", name: "挂载书" },
+          genrePack: { id: "diary" },
+          documents: [],
+        });
+      }
+      if (url.includes("/export")) {
+        return createJsonResponse({
+          workspaceId: "new-book",
+          name: "新书",
+          filename: "新书.md",
+          format: "markdown_bundle",
+          markdown: "# 新书\n",
+          documentCount: 1,
+          totalWords: 12,
+          exportedAt: "2026-12-31T00:00:00Z",
+        });
+      }
+      if (url.endsWith("/events")) {
+        const sse =
+          'data: {"type":"connected","workspaceId":"new-book","timestamp":1}\n\n' +
+          ': keepalive\n\n' +
+          'data: {"type":"document_updated","workspaceId":"new-book","docId":"001-序章","reconcileSummary":{"exact":2,"relocated":1,"disconnected":0},"timestamp":2}\n\n';
+        const bytes = new TextEncoder().encode(sse);
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(bytes.slice(0, 40));
+            controller.enqueue(bytes.slice(40));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      return createJsonResponse({});
+    }) as unknown as typeof fetch;
+
+    const client = createTypibookClient({
+      baseUrl: "http://127.0.0.1:4320",
+      fetchImpl: mockFetch,
+    });
+
+    const created = await client.initWorkspace({
+      rootPath: "/tmp/new-book",
+      name: "新书",
+      genre: "long-fiction",
+    });
+    expect(created.summary.id).toBe("new-book");
+
+    const mounted = await client.mountWorkspace({ rootPath: "/tmp/mounted-book" });
+    expect(mounted.summary.id).toBe("mounted-book");
+
+    const exported = await client.exportWorkspace("new-book", { includePrivate: true });
+    expect(exported.filename).toBe("新书.md");
+
+    const watchEvents: Array<{ type: string; docId?: string }> = [];
+    await client.subscribeWorkspaceEvents("new-book", (ev) => {
+      watchEvents.push({ type: ev.type, docId: ev.docId });
+    });
+
+    expect(watchEvents).toEqual([
+      { type: "connected", docId: undefined },
+      { type: "document_updated", docId: "001-序章" },
+    ]);
+    expect(calls).toEqual([
+      "POST http://127.0.0.1:4320/api/v1/workspaces/init",
+      "POST http://127.0.0.1:4320/api/v1/workspaces/mount",
+      "GET http://127.0.0.1:4320/api/v1/workspaces/new-book/export?includePrivate=true",
+      "GET http://127.0.0.1:4320/api/v1/workspaces/new-book/events",
+    ]);
+  });
 });

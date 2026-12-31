@@ -5,6 +5,8 @@ import type {
   PseudonymEntry,
   TraceStorePort,
   WorkspaceConfig,
+  WorkspaceStateCachePort,
+  WorkspaceStateSnapshot,
   WorkspaceStoragePort,
 } from "@typibook/contracts";
 
@@ -126,5 +128,21 @@ export class InMemoryTraceStore implements TraceStorePort {
 
   async getTrace(traceId: string): Promise<ContextTraceSnapshot | null> {
     return this.traces.get(traceId) ?? null;
+  }
+}
+
+export class InMemoryStateCache implements WorkspaceStateCachePort {
+  private snapshot: WorkspaceStateSnapshot | null = null;
+
+  async loadState(): Promise<WorkspaceStateSnapshot | null> {
+    return this.snapshot ? structuredClone(this.snapshot) : null;
+  }
+
+  async saveState(snapshot: WorkspaceStateSnapshot): Promise<void> {
+    this.snapshot = structuredClone(snapshot);
+  }
+
+  async clearState(): Promise<void> {
+    this.snapshot = null;
   }
 }
