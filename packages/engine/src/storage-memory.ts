@@ -88,6 +88,10 @@ export class InMemoryStorageAdapter implements WorkspaceStoragePort {
     this.canonFiles.set(relativePath, content);
   }
 
+  async deleteCanonFile(relativePath: string): Promise<void> {
+    this.canonFiles.delete(relativePath);
+  }
+
   async readAssertionsLedger(): Promise<BiTemporalAssertion[]> {
     return structuredClone(this.assertionsLedger);
   }

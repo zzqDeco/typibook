@@ -497,4 +497,99 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
       await reloadEngine.dispose();
     }
   });
+
+  test("edits pure-text canon/north-star.md, canon/style.md, and canon/entities/*.md while preserving pending proposals", async () => {
+    const canonDir = path.join(tmpRoot, "canon-studio-book");
+    const created = await client.initWorkspace({
+      rootPath: canonDir,
+      name: "青灯旧事",
+      genre: "long-fiction",
+      initialChapterTitle: "第一章 雨巷旧灯",
+    });
+    const wsId = created.summary.id;
+    const firstDocId = created.documents[0].docId;
+
+    // Seed a paragraph containing a custom taboo phrase we will add via saveCanonDocs
+    const docBefore = await client.getDocument(wsId, firstDocId);
+    await client.saveDocument(wsId, firstDocId, {
+      rawText: `${docBefore.rawText}\n\n窗外忽然刮起一阵刺骨寒风，桌上的青灯晃了晃。\n`,
+    });
+
+    // Create a pending proposal to verify canon mutations preserve transient session state!
+    const draft = await client.streamWriterTask(wsId, {
+      docId: firstDocId,
+      instruction: "续写一句青灯细节",
+      mode: "insert_after",
+      runtimeOverride: "mock",
+    });
+    expect(draft.proposals.length).toBeGreaterThanOrEqual(1);
+    const pendingPropId = draft.proposals[0].id;
+
+    // 1. Read canon overview
+    const initialCanon = await client.getCanon(wsId);
+    expect(initialCanon.northStarMarkdown).toContain("青灯旧事");
+    expect(initialCanon.entities).toHaveLength(0);
+
+    // 2. Save north-star.md & style.md with a brand-new taboo phrase -> triggers static linter immediately
+    const updatedDocsCanon = await client.saveCanonDocs(wsId, {
+      northStarMarkdown: "# 青灯旧事 · 新主旨\n\n雨夜守灯，旧账难清。\n",
+      styleMarkdown: [
+        "---",
+        "stance: 冷峻克制",
+        "rhythm: 短句为主",
+        "taboo_phrases:",
+        "  - 刺骨寒风",
+        "---",
+        "",
+        "> 檐水顺着青瓦滴进石槽。",
+        "",
+      ].join("\n"),
+    });
+    expect(updatedDocsCanon.parsedStyle.tabooPhrases).toContain("刺骨寒风");
+    expect(fs.readFileSync(path.join(canonDir, "canon", "north-star.md"), "utf8")).toContain(
+      "雨夜守灯",
+    );
+
+    const diagsAfterStyle = await client.listDiagnostics(wsId, firstDocId);
+    expect(
+      diagsAfterStyle.some(
+        (d) => d.rubric === "ai_cliche" && d.quote.includes("刺骨寒风") && d.status === "active",
+      ),
+    ).toBe(true);
+
+    // 3. Upsert a new canon entity -> writes canon/entities/lin-yan.md & appears in As-Of snapshot
+    const afterUpsert = await client.upsertCanonEntity(wsId, {
+      id: "lin-yan",
+      name: "林砚",
+      kind: "character",
+      secretTier: "confidential",
+      aliases: [{ alias: "林掌柜", fromTick: 1 }],
+      description: "城南旧茶楼掌柜",
+      originState: "守着半间漏雨茶楼",
+      horizonTrend: "暗中传递盐政密信",
+      maskPresentation: "整日拨弄残缺算盘的病弱掌柜",
+      truth: "实为旧案唯一幸存证人",
+      bodyNotes: "惯用左手提壶。",
+    });
+    expect(afterUpsert.entities).toHaveLength(1);
+    expect(afterUpsert.entities[0].id).toBe("lin-yan");
+    expect(afterUpsert.entities[0].aliases).toEqual([{ alias: "林掌柜", fromTick: 1 }]);
+    expect(fs.existsSync(path.join(canonDir, "canon", "entities", "lin-yan.md"))).toBe(true);
+
+    const snapWithEntity = await client.getAsOfSnapshot(wsId, 1);
+    expect(snapWithEntity.states.some((s) => s.symbol.id === "lin-yan")).toBe(true);
+
+    // 4. Delete canon entity -> removes disk file & cleans derived symbol while keeping pending proposal alive!
+    const afterDelete = await client.deleteCanonEntity(wsId, "lin-yan");
+    expect(afterDelete.entities).toHaveLength(0);
+    expect(fs.existsSync(path.join(canonDir, "canon", "entities", "lin-yan.md"))).toBe(false);
+
+    const snapAfterDelete = await client.getAsOfSnapshot(wsId, 1);
+    expect(snapAfterDelete.states.some((s) => s.symbol.id === "lin-yan")).toBe(false);
+
+    const proposalsAfterCanonOps = await client.listProposals(wsId);
+    expect(
+      proposalsAfterCanonOps.some((p) => p.id === pendingPropId && p.status === "pending"),
+    ).toBe(true);
+  });
 });

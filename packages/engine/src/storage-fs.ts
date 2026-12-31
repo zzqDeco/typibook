@@ -187,6 +187,13 @@ export class LocalFsStorageAdapter implements WorkspaceStoragePort {
     fs.writeFileSync(full, content, "utf8");
   }
 
+  async deleteCanonFile(relativePath: string): Promise<void> {
+    const full = assertSafeRelativePath(this.canonDir, relativePath);
+    if (fs.existsSync(full)) {
+      fs.rmSync(full, { force: true });
+    }
+  }
+
   async readAssertionsLedger(): Promise<BiTemporalAssertion[]> {
     return readJsonl<BiTemporalAssertion>(this.assertionsLedgerPath);
   }

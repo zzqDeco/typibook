@@ -17,6 +17,9 @@ import type {
   PrivacyPolicy,
   Proposal,
   PseudonymEntry,
+  SecretTier,
+  StyleSpec,
+  SymbolKind,
   TransparencyMode,
   WorkspaceConfig,
   WorkspaceSummary,
@@ -205,6 +208,56 @@ export interface VaultPreviewResponse {
   masked: string;
   unmasked: string;
   appliedCount: number;
+}
+
+export interface CanonEntityDoc {
+  id: string;
+  relativePath: string;
+  name: string;
+  kind: SymbolKind;
+  secretTier: SecretTier;
+  aliases: Array<{ alias: string; fromTick: number }>;
+  description: string;
+  maskPresentation?: string;
+  truth?: string;
+  readerQuestion?: string;
+  secretKeywords?: string[];
+  originState?: string;
+  horizonTrend?: string;
+  attributes?: Record<string, unknown>;
+  knowing?: Record<string, string>;
+  bodyNotes: string;
+  rawMarkdown: string;
+}
+
+export interface CanonOverviewResponse {
+  northStarMarkdown: string;
+  styleMarkdown: string;
+  parsedStyle: StyleSpec;
+  entities: CanonEntityDoc[];
+}
+
+export interface SaveCanonDocRequest {
+  northStarMarkdown?: string;
+  styleMarkdown?: string;
+}
+
+export interface UpsertCanonEntityRequest {
+  id: string;
+  name: string;
+  kind: SymbolKind;
+  secretTier: SecretTier;
+  aliases?: Array<{ alias: string; fromTick: number }>;
+  description?: string;
+  maskPresentation?: string;
+  truth?: string;
+  readerQuestion?: string;
+  secretKeywords?: string[];
+  originState?: string;
+  horizonTrend?: string;
+  attributes?: Record<string, unknown>;
+  knowing?: Record<string, string>;
+  bodyNotes?: string;
 }
 
 export interface EngineHealthResponse {
