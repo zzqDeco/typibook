@@ -14,47 +14,18 @@ import type {
   WorkspaceStoragePort,
 } from "@typibook/contracts";
 import { buildMacroMap, foldSymbolState } from "./bitemporal-fold";
-import {
-  cosineSimilarity,
-  extractSearchTokens,
-  LocalHashEmbeddingProvider,
-  type EmbeddingProvider,
-} from "./embedder";
+import { expandQueryWithActiveAliases, extractSearchTokens } from "./lexical-tokens";
 import { detectTemporalContradictions } from "./fuzzy-time";
 
 export interface SqliteIndexOptions {
   workspaceId?: string;
-  embedder?: EmbeddingProvider;
-  embeddingDims?: number;
 }
 
-const RRF_K = 60;
-
-function encodeFloat32LE(vec: Float32Array): Uint8Array {
-  const buf = new ArrayBuffer(vec.length * 4);
-  const view = new DataView(buf);
-  for (let i = 0; i < vec.length; i++) {
-    view.setFloat32(i * 4, vec[i], true);
-  }
-  return new Uint8Array(buf);
-}
-
-function decodeFloat32LE(blob: Uint8Array | ArrayBuffer): Float32Array {
-  const bytes = blob instanceof Uint8Array ? blob : new Uint8Array(blob);
-  const count = Math.floor(bytes.byteLength / 4);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, count * 4);
-  const out = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    out[i] = view.getFloat32(i * 4, true);
-  }
-  return out;
-}
-
-function buildSafeFtsQuery(query: string): string | null {
-  const tokens = Array.from(new Set(extractSearchTokens(query))).filter((t) => t.length > 0);
-  if (tokens.length === 0) return null;
+function buildSafeFtsQuery(tokens: string[]): string | null {
+  const unique = Array.from(new Set(tokens)).filter((t) => t.length > 0);
+  if (unique.length === 0) return null;
   // Cap token clause count to keep FTS5 MATCH fast on very long queries
-  const limited = tokens.slice(0, 64);
+  const limited = unique.slice(0, 64);
   return limited.map((tok) => `"${tok.replace(/"/g, '""')}"`).join(" OR ");
 }
 
@@ -73,16 +44,11 @@ interface DocumentRow {
   spans_json: string;
 }
 
-interface SurvivorRow {
+interface FtsRow {
   span_id: string;
   doc_id: string;
   tick: number;
   text: string;
-  vector: Uint8Array;
-}
-
-interface FtsRow {
-  span_id: string;
   bm25_score: number;
 }
 
@@ -98,20 +64,16 @@ interface ChapterDigestRow {
 }
 
 /**
- * SQLite + FTS5 + Float32 BLOB vector implementation of DerivedIndexPort.
- * Enforces SQL filter-first (`WHERE tick <= ?`) before reading vectors or FTS ranks,
- * ensuring 0% future-tick leakage into candidate pools.
+ * SQLite + FTS5 BM25 implementation of DerivedIndexPort with zero embedding/vector dependencies.
+ * Enforces SQL filter-first (`WHERE tick <= ?`) before FTS ranking, ensuring 0% future-tick leakage.
  */
 export class SqliteIndexAdapter implements DerivedIndexPort {
   private readonly db: Database;
   private workspaceId: string;
-  private readonly embedder: EmbeddingProvider;
   private closed = false;
 
   constructor(dbPath: string, options: SqliteIndexOptions = {}) {
     this.workspaceId = options.workspaceId ?? "default";
-    this.embedder =
-      options.embedder ?? new LocalHashEmbeddingProvider(options.embeddingDims ?? 128);
     this.db = new Database(dbPath, { create: true });
 
     if (dbPath !== ":memory:") {
@@ -157,15 +119,6 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
         tick UNINDEXED,
         tokenized_text
       );
-
-      CREATE TABLE IF NOT EXISTS span_vectors (
-        span_id TEXT PRIMARY KEY,
-        doc_id TEXT NOT NULL,
-        tick INTEGER NOT NULL,
-        dims INTEGER NOT NULL,
-        vector BLOB NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_span_vectors_tick ON span_vectors(tick);
 
       CREATE TABLE IF NOT EXISTS symbols (
         id TEXT PRIMARY KEY,
@@ -220,27 +173,13 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
   }
 
   async upsertDocument(doc: ParsedDocument): Promise<void> {
-    const preparedSpans: Array<{
-      span: Span;
-      tokenized: string;
-      encodedVec: Uint8Array;
-      dims: number;
-    }> = [];
-
-    for (const span of doc.spans) {
-      const tokenized = extractSearchTokens(span.text).join(" ");
-      const vec = await this.embedder.embed(span.text);
-      preparedSpans.push({
-        span,
-        tokenized,
-        encodedVec: encodeFloat32LE(vec),
-        dims: vec.length,
-      });
-    }
+    const preparedSpans = doc.spans.map((span) => ({
+      span,
+      tokenized: extractSearchTokens(span.text).join(" "),
+    }));
 
     const tx = this.db.transaction(() => {
       this.db.run("DELETE FROM spans_fts WHERE doc_id = ?", [doc.meta.docId]);
-      this.db.run("DELETE FROM span_vectors WHERE doc_id = ?", [doc.meta.docId]);
       this.db.run("DELETE FROM spans WHERE doc_id = ?", [doc.meta.docId]);
 
       this.db.run(
@@ -272,10 +211,6 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
         `INSERT INTO spans_fts (span_id, doc_id, tick, tokenized_text)
          VALUES (?, ?, ?, ?)`,
       );
-      const insertVec = this.db.prepare(
-        `INSERT INTO span_vectors (span_id, doc_id, tick, dims, vector)
-         VALUES (?, ?, ?, ?, ?)`,
-      );
 
       for (const item of preparedSpans) {
         insertSpan.run(
@@ -288,13 +223,6 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
           item.span.isPrivate ? 1 : 0,
         );
         insertFts.run(item.span.spanId, doc.meta.docId, doc.meta.tick, item.tokenized);
-        insertVec.run(
-          item.span.spanId,
-          doc.meta.docId,
-          doc.meta.tick,
-          item.dims,
-          item.encodedVec,
-        );
       }
     });
 
@@ -304,7 +232,6 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
   async deleteDocument(docId: string): Promise<void> {
     const tx = this.db.transaction(() => {
       this.db.run("DELETE FROM spans_fts WHERE doc_id = ?", [docId]);
-      this.db.run("DELETE FROM span_vectors WHERE doc_id = ?", [docId]);
       this.db.run("DELETE FROM spans WHERE doc_id = ?", [docId]);
       this.db.run("DELETE FROM chapter_digests WHERE doc_id = ?", [docId]);
       this.db.run("DELETE FROM documents WHERE doc_id = ?", [docId]);
@@ -499,126 +426,49 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
     const limit = options.limit ?? 10;
     if (!trimmed || limit <= 0) return [];
 
-    // CRITICAL INVARIANT: SQL WHERE tick <= ? filters FIRST before reading surviving vectors & FTS matches.
-    const survivorRows =
+    const symbols = await this.listSymbols();
+    const expandedTokens = expandQueryWithActiveAliases(trimmed, symbols, options.maxTick);
+    const ftsQuery = buildSafeFtsQuery(expandedTokens);
+    if (!ftsQuery) return [];
+
+    // CRITICAL INVARIANT: SQL WHERE s.tick <= ? filters FIRST before FTS5 BM25 ranking.
+    const rows =
       options.docId !== undefined
         ? this.db
-            .query<SurvivorRow, [number, string]>(
-              `SELECT s.span_id, s.doc_id, s.tick, s.text, v.vector
-               FROM spans s
-               JOIN span_vectors v ON v.span_id = s.span_id
-               WHERE s.tick <= ? AND s.doc_id = ?`,
+            .query<FtsRow, [number, string, string, number]>(
+              `SELECT s.span_id, s.doc_id, s.tick, s.text, bm25(spans_fts) AS bm25_score
+               FROM spans_fts
+               JOIN spans s ON s.span_id = spans_fts.span_id
+               WHERE s.tick <= ? AND s.doc_id = ? AND spans_fts MATCH ?
+               ORDER BY bm25_score ASC, s.tick ASC, s.span_id ASC
+               LIMIT ?`,
             )
-            .all(options.maxTick, options.docId)
+            .all(options.maxTick, options.docId, ftsQuery, limit)
         : this.db
-            .query<SurvivorRow, [number]>(
-              `SELECT s.span_id, s.doc_id, s.tick, s.text, v.vector
-               FROM spans s
-               JOIN span_vectors v ON v.span_id = s.span_id
-               WHERE s.tick <= ?`,
+            .query<FtsRow, [number, string, number]>(
+              `SELECT s.span_id, s.doc_id, s.tick, s.text, bm25(spans_fts) AS bm25_score
+               FROM spans_fts
+               JOIN spans s ON s.span_id = spans_fts.span_id
+               WHERE s.tick <= ? AND spans_fts MATCH ?
+               ORDER BY bm25_score ASC, s.tick ASC, s.span_id ASC
+               LIMIT ?`,
             )
-            .all(options.maxTick);
+            .all(options.maxTick, ftsQuery, limit);
 
-    if (survivorRows.length === 0) return [];
-
-    const survivorById = new Map<string, SurvivorRow>();
-    for (const row of survivorRows) {
-      survivorById.set(row.span_id, row);
-    }
-
-    // FTS5 BM25 query ALSO strictly filtered by WHERE s.tick <= ?
-    const bm25RankMap = new Map<string, number>();
-    const ftsQuery = buildSafeFtsQuery(trimmed);
-    if (ftsQuery) {
-      const ftsRows =
-        options.docId !== undefined
-          ? this.db
-              .query<FtsRow, [number, string, string]>(
-                `SELECT s.span_id, bm25(spans_fts) AS bm25_score
-                 FROM spans_fts
-                 JOIN spans s ON s.span_id = spans_fts.span_id
-                 WHERE s.tick <= ? AND s.doc_id = ? AND spans_fts MATCH ?
-                 ORDER BY bm25_score ASC`,
-              )
-              .all(options.maxTick, options.docId, ftsQuery)
-          : this.db
-              .query<FtsRow, [number, string]>(
-                `SELECT s.span_id, bm25(spans_fts) AS bm25_score
-                 FROM spans_fts
-                 JOIN spans s ON s.span_id = spans_fts.span_id
-                 WHERE s.tick <= ? AND spans_fts MATCH ?
-                 ORDER BY bm25_score ASC`,
-              )
-              .all(options.maxTick, ftsQuery);
-
-      let rank = 1;
-      for (const row of ftsRows) {
-        if (!survivorById.has(row.span_id)) continue;
-        if (!bm25RankMap.has(row.span_id)) {
-          bm25RankMap.set(row.span_id, rank++);
-        }
-      }
-    }
-
-    // Exact cosine similarity computed strictly on the pre-filtered survivor set
-    const queryVec = await this.embedder.embed(trimmed);
-    const vecScored: Array<{ spanId: string; score: number }> = [];
-    for (const row of survivorRows) {
-      const vec = decodeFloat32LE(row.vector);
-      const sim = cosineSimilarity(queryVec, vec);
-      if (sim > 0) {
-        vecScored.push({ spanId: row.span_id, score: sim });
-      }
-    }
-    vecScored.sort((a, b) => b.score - a.score || a.spanId.localeCompare(b.spanId));
-
-    const vecRankMap = new Map<string, number>();
-    const vecSimMap = new Map<string, number>();
-    vecScored.forEach((item, idx) => {
-      vecRankMap.set(item.spanId, idx + 1);
-      vecSimMap.set(item.spanId, item.score);
-    });
-
-    const candidateIds = new Set<string>([
-      ...bm25RankMap.keys(),
-      ...vecRankMap.keys(),
-    ]);
-
-    const hits: SearchHit[] = [];
-    for (const spanId of candidateIds) {
-      const row = survivorById.get(spanId);
-      if (!row) continue;
-
-      const bm25Rank = bm25RankMap.get(spanId);
-      const vectorRank = vecRankMap.get(spanId);
-      if (bm25Rank === undefined && (vecSimMap.get(spanId) ?? 0) < 0.22) {
-        continue;
-      }
-
-      const rrfScore =
-        (bm25Rank !== undefined ? 1 / (RRF_K + bm25Rank) : 0) +
-        (vectorRank !== undefined ? 1 / (RRF_K + vectorRank) : 0);
-
-      hits.push({
+    return rows.map((row, idx) => {
+      const rank = idx + 1;
+      const positiveScore = Number.isFinite(row.bm25_score) && row.bm25_score < 0
+        ? -row.bm25_score
+        : 1 / (60 + rank);
+      return {
         docId: row.doc_id,
         spanId: row.span_id,
         tick: row.tick,
         text: row.text,
-        score: rrfScore,
-        ...(bm25Rank !== undefined ? { bm25Rank } : {}),
-        ...(vectorRank !== undefined ? { vectorRank } : {}),
-      });
-    }
-
-    hits.sort(
-      (a, b) =>
-        b.score - a.score ||
-        (vecSimMap.get(b.spanId) ?? 0) - (vecSimMap.get(a.spanId) ?? 0) ||
-        a.tick - b.tick ||
-        a.spanId.localeCompare(b.spanId),
-    );
-
-    return hits.slice(0, limit);
+        score: positiveScore,
+        bm25Rank: rank,
+      };
+    });
   }
 
   async detectTemporalContradictions(maxTick?: number): Promise<TemporalContradiction[]> {
@@ -653,7 +503,6 @@ export class SqliteIndexAdapter implements DerivedIndexPort {
   async clearAll(): Promise<void> {
     const tx = this.db.transaction(() => {
       this.db.run("DELETE FROM spans_fts;");
-      this.db.run("DELETE FROM span_vectors;");
       this.db.run("DELETE FROM spans;");
       this.db.run("DELETE FROM chapter_digests;");
       this.db.run("DELETE FROM documents;");

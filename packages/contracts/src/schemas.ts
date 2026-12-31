@@ -254,7 +254,6 @@ export const SearchHitSchema = Type.Object({
   text: Type.String(),
   score: Type.Number(),
   bm25Rank: Type.Optional(Type.Number()),
-  vectorRank: Type.Optional(Type.Number()),
 });
 export type SearchHit = Static<typeof SearchHitSchema>;
 
