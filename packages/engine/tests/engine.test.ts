@@ -602,4 +602,102 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
     const remaining = await client.listWorkspaces();
     expect(remaining.some((w) => w.id === wsId)).toBe(false);
   });
+
+  test("enforces optional Bearer authToken and supports --desktop-sidecar handshake + stdin-EOF clean exit", async () => {
+    const token = "sidecar-test-token-xyz";
+    const authServer = new TypibookHttpServer({
+      engine,
+      port: 0,
+      authToken: token,
+    });
+    const started = authServer.start();
+    try {
+      const unauthRes = await fetch(`${started.url}/api/v1/health`);
+      expect(unauthRes.status).toBe(401);
+
+      const wrongRes = await fetch(`${started.url}/api/v1/workspaces`, {
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      expect(wrongRes.status).toBe(401);
+
+      const authClient = createTypibookClient({
+        baseUrl: started.url,
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const h = await authClient.getHealth();
+      expect(h.ok).toBe(true);
+    } finally {
+      authServer.stop();
+    }
+
+    // Spawn CLI in --desktop-sidecar mode with ephemeral port 0 + env token
+    const cliPath = path.join(REPO_ROOT, "packages", "engine", "src", "cli.ts");
+    const verProc = Bun.spawnSync([process.execPath, "run", cliPath, "--version"], {
+      cwd: REPO_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(verProc.exitCode).toBe(0);
+    expect(verProc.stdout.toString("utf8").trim()).toMatch(/^typibook-engine \d+\.\d+\.\d+$/);
+
+    const sidecarToken = "desktop-sidecar-secret-123";
+    const proc = Bun.spawn(
+      [process.execPath, "run", cliPath, "serve", "--host", "127.0.0.1", "--port", "0", "--desktop-sidecar"],
+      {
+        cwd: REPO_ROOT,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, TYPIBOOK_AUTH_TOKEN: sidecarToken },
+      },
+    );
+
+    try {
+      const reader = proc.stdout.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let readyPayload: { url: string; port: number } | null = null;
+      const deadline = Date.now() + 8_000;
+
+      while (!readyPayload && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        for (const line of buf.split(/\r?\n/)) {
+          if (line.startsWith("TYPIBOOK_SIDECAR_READY ")) {
+            readyPayload = JSON.parse(line.slice("TYPIBOOK_SIDECAR_READY ".length)) as {
+              url: string;
+              port: number;
+            };
+            break;
+          }
+        }
+      }
+      reader.releaseLock();
+
+      expect(readyPayload).not.toBeNull();
+      expect(readyPayload!.port).toBeGreaterThan(0);
+
+      // Verify Bearer auth enforced on sidecar
+      const denied = await fetch(`${readyPayload!.url}/api/v1/workspaces`);
+      expect(denied.status).toBe(401);
+
+      const allowed = await fetch(`${readyPayload!.url}/api/v1/workspaces`, {
+        headers: { Authorization: `Bearer ${sidecarToken}` },
+      });
+      expect(allowed.status).toBe(200);
+      expect(await allowed.json()).toEqual([]);
+
+      // Closing stdin MUST trigger automatic clean shutdown (0 orphan processes)
+      proc.stdin.end();
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(0);
+    } finally {
+      try {
+        proc.kill();
+      } catch {
+        // Already exited cleanly
+      }
+    }
+  });
 });

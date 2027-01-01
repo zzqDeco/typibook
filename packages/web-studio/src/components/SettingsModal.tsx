@@ -11,6 +11,7 @@ import type {
   WorkspaceConfig,
 } from "@typibook/contracts";
 import type { ThemeId } from "@typibook/design-tokens";
+import type { RemoteConnectionConfig } from "../desktop-bridge";
 import {
   Badge,
   Button,
@@ -41,6 +42,9 @@ export interface SettingsModalProps {
   onTransparencyChange: (mode: TransparencyMode) => void;
   onExportMarkdown: () => void;
   exporting: boolean;
+  isDesktop: boolean;
+  remoteConfig: RemoteConnectionConfig;
+  onSaveRemoteConfig: (next: RemoteConnectionConfig) => void;
   onNotify: (tone: "info" | "success" | "error", message: string) => void;
   onWorkspaceMutated: () => Promise<void>;
 }
@@ -94,10 +98,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTransparencyChange,
   onExportMarkdown,
   exporting,
+  isDesktop,
+  remoteConfig,
+  onSaveRemoteConfig,
   onNotify,
   onWorkspaceMutated,
 }) => {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
+  const [connEnabled, setConnEnabled] = useState(remoteConfig.enabled);
+  const [connUrl, setConnUrl] = useState(remoteConfig.baseUrl);
+  const [connToken, setConnToken] = useState(remoteConfig.authToken);
 
   // Agents
   const [roleDrafts, setRoleDrafts] = useState<Record<RoleKey, RoleDraft>>(() => ({
@@ -121,13 +131,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setConnEnabled(remoteConfig.enabled);
+      setConnUrl(remoteConfig.baseUrl);
+      setConnToken(remoteConfig.authToken);
       setRoleDrafts({
         writer: roleToDraft(workspaceConfig.agents.writer),
         extractor: roleToDraft(workspaceConfig.agents.extractor),
         blind_reader: roleToDraft(workspaceConfig.agents.blind_reader),
       });
     }
-  }, [open, initialTab, workspaceConfig]);
+  }, [open, initialTab, workspaceConfig, remoteConfig]);
 
   const loadVault = useCallback(async () => {
     if (!workspaceId) return;
@@ -300,6 +313,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 导出
               </Button>
+            </div>
+
+            <div className="studio-setting-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 500 }}>引擎连接</span>
+                <SegmentedControl<"local" | "remote">
+                  ariaLabel="服务端连接模式"
+                  value={connEnabled ? "remote" : "local"}
+                  onChange={(v) => {
+                    const nextEnabled = v === "remote";
+                    setConnEnabled(nextEnabled);
+                    if (!nextEnabled && remoteConfig.enabled) {
+                      onSaveRemoteConfig({ enabled: false, baseUrl: connUrl.trim(), authToken: connToken.trim() });
+                    }
+                  }}
+                  options={[
+                    { value: "local", label: isDesktop ? "内置本地引擎" : "当前同源服务" },
+                    { value: "remote", label: "自定义远程服务" },
+                  ]}
+                />
+              </div>
+              {connEnabled ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="studio-grid-2">
+                    <input
+                      className="tb-input"
+                      value={connUrl}
+                      onChange={(e) => setConnUrl(e.target.value)}
+                      placeholder="https://book.example.com"
+                    />
+                    <input
+                      className="tb-input"
+                      type="password"
+                      value={connToken}
+                      onChange={(e) => setConnToken(e.target.value)}
+                      placeholder="访问 Token（可选）"
+                    />
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!connUrl.trim()}
+                      onClick={() => {
+                        onSaveRemoteConfig({
+                          enabled: true,
+                          baseUrl: connUrl.trim(),
+                          authToken: connToken.trim(),
+                        });
+                        onNotify("success", "已切换引擎连接。");
+                      }}
+                    >
+                      保存并重连
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         ) : null}

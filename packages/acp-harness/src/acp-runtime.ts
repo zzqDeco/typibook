@@ -66,12 +66,14 @@ export const KNOWN_ACP_AGENT_PRESETS: readonly AcpAgentPreset[] = [
 ] as const;
 
 function readHarnessVersion(): string {
+  const envVersion = process.env.TYPIBOOK_VERSION?.trim();
+  if (envVersion) return envVersion;
   try {
     const pkgPath = path.resolve(import.meta.dir, "../package.json");
     const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    return parsed.version ?? "0.1.0";
+    return parsed.version ?? "0.2.0";
   } catch {
-    return "0.1.0";
+    return "0.2.0";
   }
 }
 
@@ -126,13 +128,23 @@ function resolveBinaryPath(command: string): string | undefined {
   if (fromPath) {
     return fromPath;
   }
-  const localBin = path.join(os.homedir(), ".local", "bin", command);
-  try {
-    fs.accessSync(localBin, fs.constants.X_OK);
-    return localBin;
-  } catch {
-    return undefined;
+  const home = os.homedir();
+  const candidates = [
+    path.join(home, ".local", "bin", command),
+    path.join(home, ".bun", "bin", command),
+    path.join(home, ".cargo", "bin", command),
+    path.join("/opt/homebrew/bin", command),
+    path.join("/usr/local/bin", command),
+  ];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Try next standard executable path
+    }
   }
+  return undefined;
 }
 
 function isFxCommand(command: string): boolean {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import {
   collectWorkspaceManifestPaths,
@@ -37,19 +37,55 @@ function bumpVersions(rawVersion: string): void {
   }
 
   const manifests = collectWorkspaceManifestPaths(REPO_ROOT);
+  const updatedFiles: string[] = [];
   for (const manifestPath of manifests) {
     const content = readFileSync(manifestPath, "utf8");
     const pkg = JSON.parse(content) as Record<string, unknown>;
     pkg["version"] = clean;
     writeFileSync(manifestPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+    updatedFiles.push(manifestPath);
+  }
+
+  const tauriConfPath = join(
+    REPO_ROOT,
+    "apps",
+    "desktop",
+    "src-tauri",
+    "tauri.conf.json",
+  );
+  if (existsSync(tauriConfPath)) {
+    const conf = JSON.parse(readFileSync(tauriConfPath, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    conf["version"] = clean;
+    writeFileSync(tauriConfPath, `${JSON.stringify(conf, null, 2)}\n`, "utf8");
+    updatedFiles.push(tauriConfPath);
+  }
+
+  const cargoTomlPath = join(
+    REPO_ROOT,
+    "apps",
+    "desktop",
+    "src-tauri",
+    "Cargo.toml",
+  );
+  if (existsSync(cargoTomlPath)) {
+    const cargo = readFileSync(cargoTomlPath, "utf8");
+    const nextCargo = cargo.replace(
+      /^version\s*=\s*"[^"]*"/m,
+      `version = "${clean}"`,
+    );
+    writeFileSync(cargoTomlPath, nextCargo, "utf8");
+    updatedFiles.push(cargoTomlPath);
   }
 
   console.log(
-    `Updated ${manifests.length} manifests to v${clean}:\n` +
-      manifests.map((p) => `  - ${relative(REPO_ROOT, p)}`).join("\n") +
+    `Updated ${updatedFiles.length} manifests to v${clean}:\n` +
+      updatedFiles.map((p) => `  - ${relative(REPO_ROOT, p)}`).join("\n") +
       `\n\nNext steps (GitButler PR workflow):\n` +
       `  1. bun run check\n` +
-      `  2. but commit -b chore/release-v${clean} -m "chore(release): bump version to v${clean}" ${manifests.map((p) => relative(REPO_ROOT, p)).join(" ")}\n` +
+      `  2. but commit -b chore/release-v${clean} -m "chore(release): bump version to v${clean}" ${updatedFiles.map((p) => relative(REPO_ROOT, p)).join(" ")}\n` +
       `  3. but pr new chore/release-v${clean} -m "chore(release): bump version to v${clean}"\n` +
       `  4. Squash-merge PR once '${REQUIRED_CI_CHECK}' passes, run 'but pull', wait for main CI, then run 'bun run release:cut'.`,
   );

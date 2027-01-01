@@ -25,6 +25,24 @@ bun run dev:server
 # Open http://127.0.0.1:4320
 ```
 
+### Native Desktop Client (Tauri v2 + Compiled Bun Sidecar)
+
+Requires a Rust toolchain (`cargo` / `rustc`) in addition to Bun. Bundles `@typibook/web-studio` and a standalone `typibook-engine` binary into a native `Typibook.app` / `.dmg` with native folder picking, Save-As Markdown export, authenticated loopback sidecar lifecycle, and optional remote server switching.
+
+```bash
+# Launch the native desktop client in development mode
+bun run desktop:dev
+
+# Compile the standalone engine sidecar and bundle Typibook.app (+ .dmg on macOS)
+bun run desktop:build
+
+# Build, Developer-ID sign (Hardened Runtime), Apple-notarize & staple macOS DMG/App locally
+APPLE_NOTARY_PROFILE=typibook-notary bun run desktop:release
+
+# Check or sync Apple signing & notarization secrets for automated GitHub Releases
+./scripts/setup-apple-signing.sh --check
+```
+
 ### CLI Workflows
 
 ```bash

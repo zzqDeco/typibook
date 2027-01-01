@@ -23,12 +23,14 @@ import type {
 import { discoverExampleWorkspaceHints, type TypibookEngine } from "./engine";
 
 function readEngineVersion(): string {
+  const envVersion = process.env.TYPIBOOK_VERSION?.trim();
+  if (envVersion) return envVersion;
   try {
     const pkgPath = path.resolve(import.meta.dir, "../../../package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    return pkg.version ?? "0.1.0";
+    return pkg.version ?? "0.2.0";
   } catch {
-    return "0.1.0";
+    return "0.2.0";
   }
 }
 
@@ -40,6 +42,8 @@ export interface TypibookHttpServerOptions {
   port?: number;
   staticDir?: string;
   corsOrigin?: string;
+  authToken?: string;
+  examplesRootDir?: string;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -63,6 +67,8 @@ export class TypibookHttpServer {
   private readonly requestedPort: number;
   private readonly staticDir?: string;
   private readonly corsOrigin: string;
+  private readonly authToken?: string;
+  private readonly examplesRootDir?: string;
   private server: ReturnType<typeof Bun.serve> | null = null;
   private readonly activeSseCleanups = new Set<() => void>();
 
@@ -72,6 +78,8 @@ export class TypibookHttpServer {
     this.requestedPort = options.port ?? 4320;
     this.staticDir = options.staticDir;
     this.corsOrigin = options.corsOrigin ?? "*";
+    this.authToken = options.authToken?.trim() || undefined;
+    this.examplesRootDir = options.examplesRootDir;
   }
 
   get url(): string {
@@ -143,10 +151,21 @@ export class TypibookHttpServer {
       return new Response(null, { status: 204, headers: this.corsHeaders() });
     }
 
+    if (this.authToken && pathname.startsWith("/api/")) {
+      const authHeader = req.headers.get("authorization") ?? "";
+      const expected = `Bearer ${this.authToken}`;
+      if (authHeader !== expected) {
+        return this.json({ error: "Unauthorized" }, 401);
+      }
+    }
+
     try {
       // Health
       if (method === "GET" && pathname === "/api/v1/health") {
-        const repoRoot = path.resolve(import.meta.dir, "../../..");
+        const repoRoot =
+          this.examplesRootDir ??
+          process.env.TYPIBOOK_EXAMPLES_DIR ??
+          path.resolve(import.meta.dir, "../../..");
         const [harness, examples] = await Promise.all([
           this.engine.getHarnessStatus(),
           discoverExampleWorkspaceHints(repoRoot),

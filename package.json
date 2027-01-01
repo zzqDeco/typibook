@@ -21,9 +21,16 @@
     "release:cut": "bun run scripts/release.ts cut",
     "dev:server": "bun run packages/engine/src/cli.ts serve --port 4320",
     "dev:web": "bun run --cwd packages/web-studio dev",
+    "desktop:icons": "bun run scripts/generate-desktop-icons.ts",
+    "desktop:sidecar": "bun run scripts/build-desktop-sidecar.ts",
+    "desktop:check": "cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check && cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "desktop:dev": "bun run scripts/desktop.ts dev",
+    "desktop:build": "bun run scripts/desktop.ts build",
+    "desktop:release": "bun run scripts/desktop.ts release",
     "typibook": "bun run packages/engine/src/cli.ts"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
     "@types/bun": "^1.2.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
