@@ -47,13 +47,53 @@ export function verifyWorkspaceVersions(repoRoot: string): {
     }
   }
 
+  const checkedManifests = [...manifests];
+  const tauriConfPath = join(
+    repoRoot,
+    "apps",
+    "desktop",
+    "src-tauri",
+    "tauri.conf.json",
+  );
+  if (existsSync(tauriConfPath)) {
+    checkedManifests.push(tauriConfPath);
+    const conf = JSON.parse(readFileSync(tauriConfPath, "utf8")) as {
+      version?: string;
+    };
+    if (conf.version !== rootVersion) {
+      mismatches.push(
+        `${relative(repoRoot, tauriConfPath)} (tauri): expected ${rootVersion}, got ${conf.version ?? "<missing>"}`,
+      );
+    }
+  }
+
+  const cargoTomlPath = join(
+    repoRoot,
+    "apps",
+    "desktop",
+    "src-tauri",
+    "Cargo.toml",
+  );
+  if (existsSync(cargoTomlPath)) {
+    checkedManifests.push(cargoTomlPath);
+    const cargoContent = readFileSync(cargoTomlPath, "utf8");
+    const pkgSection = cargoContent.split(/^\[/m).find((s) => s.startsWith("package]")) ?? cargoContent;
+    const match = pkgSection.match(/^version\s*=\s*"([^"]+)"/m);
+    const cargoVersion = match?.[1];
+    if (cargoVersion !== rootVersion) {
+      mismatches.push(
+        `${relative(repoRoot, cargoTomlPath)} (cargo): expected ${rootVersion}, got ${cargoVersion ?? "<missing>"}`,
+      );
+    }
+  }
+
   if (mismatches.length > 0) {
     throw new Error(
       `Workspace version mismatch detected:\n  - ${mismatches.join("\n  - ")}`,
     );
   }
 
-  return { version: rootVersion, manifests };
+  return { version: rootVersion, manifests: checkedManifests };
 }
 
 if (import.meta.main) {

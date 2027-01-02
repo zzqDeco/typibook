@@ -45,6 +45,16 @@ import {
   type CanonSelection,
 } from "./components/CanonEditorSurface";
 import { SettingsModal, type SettingsTabId } from "./components/SettingsModal";
+import {
+  getDesktopBootstrap,
+  isDesktopApp,
+  loadRemoteConnectionConfig,
+  pickNativeDirectory,
+  saveNativeTextFile,
+  saveRemoteConnectionConfig,
+  type DesktopBootstrapInfo,
+  type RemoteConnectionConfig,
+} from "./desktop-bridge";
 
 interface ToastMessage {
   tone: "info" | "success" | "error";
@@ -78,7 +88,57 @@ function nextChatId(): string {
 }
 
 export const App: React.FC = () => {
-  const client = useMemo(() => createTypibookClient({ baseUrl: "" }), []);
+  const desktopMode = useMemo(() => isDesktopApp(), []);
+  const [desktopBootstrap, setDesktopBootstrap] = useState<DesktopBootstrapInfo | null>(null);
+  const [desktopReady, setDesktopReady] = useState<boolean>(() => !isDesktopApp());
+  const [remoteConfig, setRemoteConfig] = useState<RemoteConnectionConfig>(loadRemoteConnectionConfig);
+
+  useEffect(() => {
+    if (!desktopMode) return;
+    let cancelled = false;
+    void getDesktopBootstrap()
+      .then((info) => {
+        if (!cancelled) {
+          setDesktopBootstrap(info);
+          setDesktopReady(true);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setApiError(err instanceof Error ? err.message : String(err));
+          setDesktopReady(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [desktopMode]);
+
+  const client = useMemo(() => {
+    if (remoteConfig.enabled && remoteConfig.baseUrl) {
+      return createTypibookClient({
+        baseUrl: remoteConfig.baseUrl,
+        headers: remoteConfig.authToken
+          ? { Authorization: `Bearer ${remoteConfig.authToken}` }
+          : undefined,
+      });
+    }
+    if (desktopBootstrap) {
+      return createTypibookClient({
+        baseUrl: desktopBootstrap.engineUrl,
+        headers: desktopBootstrap.authToken
+          ? { Authorization: `Bearer ${desktopBootstrap.authToken}` }
+          : undefined,
+      });
+    }
+    return createTypibookClient({ baseUrl: "" });
+  }, [remoteConfig, desktopBootstrap]);
+
+  const handleSaveRemoteConfig = useCallback((next: RemoteConnectionConfig) => {
+    saveRemoteConnectionConfig(next);
+    setRemoteConfig(next);
+    setActiveWorkspaceId("");
+  }, []);
 
   const [theme, setTheme] = useState<ThemeId>(loadInitialTheme);
   const [health, setHealth] = useState<EngineHealthResponse | null>(null);
@@ -177,8 +237,9 @@ export const App: React.FC = () => {
   }, [client]);
 
   useEffect(() => {
+    if (!desktopReady) return;
     void loadBootstrap();
-  }, [loadBootstrap]);
+  }, [desktopReady, loadBootstrap]);
 
   const loadWorkspaceDetail = useCallback(
     async (wsId: string) => {
@@ -452,6 +513,13 @@ export const App: React.FC = () => {
     setExporting(true);
     try {
       const res = await client.exportWorkspace(activeWorkspaceId, { includePrivate: false });
+      if (desktopMode) {
+        const saved = await saveNativeTextFile(res.filename, res.markdown);
+        if (saved?.saved) {
+          notify("success", `已导出至 ${saved.path ?? res.filename}`);
+        }
+        return;
+      }
       const blob = new Blob([res.markdown], { type: "text/markdown;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -467,7 +535,7 @@ export const App: React.FC = () => {
     } finally {
       setExporting(false);
     }
-  }, [activeWorkspaceId, client, notify]);
+  }, [activeWorkspaceId, client, desktopMode, notify]);
 
   // Chat helpers
   const messages = messagesByWs[activeWorkspaceId] ?? [];
@@ -869,6 +937,15 @@ export const App: React.FC = () => {
     return found ? { spanId: found.spanId, text: found.text } : null;
   }, [attachedSpanId, doc]);
 
+  // Waiting for desktop sidecar startup (<100ms)
+  if (!desktopReady) {
+    return (
+      <div className="studio-welcome">
+        <EmptyState title="正在启动本地写作引擎…" />
+      </div>
+    );
+  }
+
   // Error fallback
   if (apiError) {
     return (
@@ -894,6 +971,10 @@ export const App: React.FC = () => {
           workspaces={workspaces}
           examples={health?.examples ?? []}
           busy={wsBusy}
+          isDesktop={desktopMode}
+          remoteConfig={remoteConfig}
+          onSaveRemoteConfig={handleSaveRemoteConfig}
+          onPickDirectory={desktopMode ? pickNativeDirectory : undefined}
           onSelectWorkspace={setActiveWorkspaceId}
           onCloseWorkspace={handleCloseWorkspace}
           onCreateWorkspace={handleCreateWorkspace}
@@ -1311,6 +1392,9 @@ export const App: React.FC = () => {
         }}
         onExportMarkdown={() => void handleExportMarkdown()}
         exporting={exporting}
+        isDesktop={desktopMode}
+        remoteConfig={remoteConfig}
+        onSaveRemoteConfig={handleSaveRemoteConfig}
         onNotify={notify}
         onWorkspaceMutated={handleWorkspaceMutated}
       />

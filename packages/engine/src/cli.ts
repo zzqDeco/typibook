@@ -11,10 +11,29 @@ function parseFlag(args: string[], flag: string): string | undefined {
   return args[idx + 1];
 }
 
+function readCliVersion(repoRoot: string): string {
+  const envVersion = process.env.TYPIBOOK_VERSION?.trim();
+  if (envVersion) return envVersion;
+  try {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
+    ) as { version?: string };
+    return pkg.version ?? "0.2.0";
+  } catch {
+    return "0.2.0";
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0] ?? "serve";
   const repoRoot = path.resolve(import.meta.dir, "../../..");
+
+  if (cmd === "--version" || cmd === "-v" || cmd === "-V" || cmd === "version") {
+    console.log(`typibook-engine ${readCliVersion(repoRoot)}`);
+    return;
+  }
+
   const explicitWorkspace = parseFlag(args, "--workspace");
   const useMock = args.includes("--mock");
 
@@ -166,31 +185,64 @@ async function main(): Promise<void> {
   // Default: serve
   const port = Number.parseInt(parseFlag(args, "--port") ?? "4320", 10);
   const hostname = parseFlag(args, "--host") ?? "127.0.0.1";
-  const staticDirCandidate = path.join(repoRoot, "packages", "web-studio", "dist");
-  const staticDir = fs.existsSync(staticDirCandidate) ? staticDirCandidate : undefined;
+  const isDesktopSidecar = args.includes("--desktop-sidecar");
+  const explicitStaticDir = parseFlag(args, "--static-dir");
+  const explicitExamplesDir = parseFlag(args, "--examples-dir");
+  const authToken = parseFlag(args, "--auth-token") ?? process.env.TYPIBOOK_AUTH_TOKEN;
+
+  const staticDirCandidate =
+    explicitStaticDir ?? path.join(repoRoot, "packages", "web-studio", "dist");
+  const staticDir =
+    staticDirCandidate && fs.existsSync(staticDirCandidate)
+      ? path.resolve(staticDirCandidate)
+      : undefined;
 
   const server = new TypibookHttpServer({
     engine,
     hostname,
     port,
     staticDir,
+    authToken,
+    examplesRootDir: explicitExamplesDir ? path.resolve(explicitExamplesDir) : undefined,
   });
   const started = server.start();
   const workspaces = await engine.listWorkspaces();
 
+  if (isDesktopSidecar) {
+    console.log(
+      `TYPIBOOK_SIDECAR_READY ${JSON.stringify({ url: started.url, port: started.port })}`,
+    );
+  }
   console.log(`Typibook Engine Server listening at ${started.url}`);
   console.log(`Loaded workspaces (${workspaces.length}): ${workspaces.map((w) => `${w.id} [${w.genre}]`).join(", ")}`);
   if (staticDir) {
     console.log(`Serving decoupled Web Studio from ${staticDir}`);
   }
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     server.stop();
     await engine.dispose();
     process.exit(0);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => {
+    void shutdown();
+  });
+  process.on("SIGTERM", () => {
+    void shutdown();
+  });
+  if (isDesktopSidecar) {
+    // Exit immediately if the parent desktop host closes stdin or crashes
+    process.stdin.resume();
+    process.stdin.on("end", () => {
+      void shutdown();
+    });
+    process.stdin.on("close", () => {
+      void shutdown();
+    });
+  }
 }
 
 if (import.meta.main) {
