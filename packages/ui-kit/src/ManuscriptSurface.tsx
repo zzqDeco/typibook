@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Award,
   Code2,
@@ -6,20 +6,22 @@ import {
   FileText,
   Lock,
   LockOpen,
-  PenLine,
+  MessageSquareQuote,
+  PanelLeft,
+  PanelRight,
   RotateCcw,
   Save,
-  Sparkles,
   Unlock,
-  Wand2,
   X,
 } from "lucide-react";
-import { Badge, Button, SegmentedControl, StatusPill } from "./primitives";
+import { Button } from "./primitives";
 
 export interface ManuscriptSpanItem {
   spanId: string;
   index: number;
   text: string;
+  startOffset?: number;
+  endOffset?: number;
   isPrivate: boolean;
   lockedByHuman: boolean;
   keepSpans: string[];
@@ -40,6 +42,13 @@ export interface ManuscriptSurfaceProps {
   syncStatus?: "synced" | "dirty" | "saving" | "external_synced";
   selectedSpanId?: string | null;
   isWriting?: boolean;
+  canRevert?: boolean;
+  onRevert?: () => void;
+  sidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
+  drawerOpen?: boolean;
+  onToggleDrawer?: () => void;
+  reviewBadgeCount?: number;
   headerActions?: React.ReactNode;
   externalUpdateBanner?: React.ReactNode;
   onDirtyChange?: (isDirty: boolean) => void;
@@ -48,33 +57,77 @@ export interface ManuscriptSurfaceProps {
   onToggleHumanLock?: (spanId: string, nextLocked: boolean) => void;
   onAddKeepSpan?: (spanId: string, phrase: string) => void;
   onRemoveKeepSpan?: (spanId: string, phrase: string) => void;
+  onFocusInChat?: (spanId?: string) => void;
   onPolishSpan?: (spanId: string, instruction: string) => void;
   onContinueWriting?: (afterSpanId: string | undefined, instruction: string) => void;
   renderAfterSpan?: (spanId: string) => React.ReactNode;
   footerSlot?: React.ReactNode;
 }
 
-const POLISH_PRESETS = [
-  "增强感官细节与画面质感，去除解释腔",
-  "收紧句式节奏，提升潜台词张力",
-  "强化人物微动作与情绪暗流，保留原句金句",
-];
+function findFrontmatterEnd(raw: string): number {
+  const match =
+    /^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n[ \t]*\r?\n|\r?\n|$)/.exec(raw);
+  return match ? match[0].length : 0;
+}
 
-const CONTINUE_PRESETS = [
-  "承接上文氛围与伏笔，自然推进下一段情节",
-  "通过克制的对话与环境留白制造悬念转折",
-  "补充人物心理暗线，严格遵守视角认知边界",
-];
+function spliceSpanInRawText(
+  baseRaw: string,
+  span: ManuscriptSpanItem,
+  nextText: string,
+): string {
+  let start = -1;
+  let end = -1;
 
-function computeDialogueRatio(spans: ManuscriptSpanItem[]): number {
-  const full = spans.map((s) => s.text).join("\n");
-  const totalChars = full.replace(/\s+/g, "").length;
-  if (totalChars === 0) {
-    return 0;
+  if (
+    typeof span.startOffset === "number" &&
+    typeof span.endOffset === "number" &&
+    baseRaw.slice(span.startOffset, span.endOffset) === span.text
+  ) {
+    start = span.startOffset;
+    end = span.endOffset;
+  } else {
+    const bodyStart = findFrontmatterEnd(baseRaw);
+    const found = baseRaw.indexOf(span.text, bodyStart);
+    if (found !== -1) {
+      start = found;
+      end = found + span.text.length;
+    }
   }
-  const matches = full.match(/[“「『"][^”」』"]+[”」』"]/g) ?? [];
-  const dialogueChars = matches.reduce((sum, m) => sum + m.replace(/\s+/g, "").length, 0);
-  return Math.min(100, Math.round((dialogueChars / totalChars) * 100));
+
+  if (start === -1 || end === -1) {
+    return baseRaw;
+  }
+
+  if (nextText.trim().length === 0) {
+    const fmEnd = findFrontmatterEnd(baseRaw);
+    const before = baseRaw.slice(0, start);
+    const after = baseRaw.slice(end);
+    if (start <= fmEnd) {
+      return `${baseRaw.slice(0, fmEnd)}${after.replace(/^(?:[ \t]*\r?\n)+/, "")}`;
+    }
+    const trimmedBefore = before.replace(/[ \t]*\r?\n[ \t]*$/, "");
+    const trimmedAfter = after.replace(/^(?:[ \t]*\r?\n)+/, "");
+    if (!trimmedAfter) {
+      return `${trimmedBefore}\n`;
+    }
+    return `${trimmedBefore}\n\n${trimmedAfter}`.replace(/\n{3,}/g, "\n\n");
+  }
+
+  return `${baseRaw.slice(0, start)}${nextText}${baseRaw.slice(end)}`;
+}
+
+function appendParagraphToRawText(baseRaw: string, paragraphText: string): string {
+  const cleaned = paragraphText.trim();
+  if (!cleaned) {
+    return baseRaw;
+  }
+  const fmEnd = findFrontmatterEnd(baseRaw);
+  const fmPart = baseRaw.slice(0, fmEnd);
+  const bodyPart = baseRaw.slice(fmEnd).trimEnd();
+  if (!bodyPart.trim()) {
+    return `${fmPart}${cleaned}\n`;
+  }
+  return `${fmPart}${bodyPart}\n\n${cleaned}\n`;
 }
 
 function highlightKeepSpans(text: string, keepSpans: string[]): React.ReactNode {
@@ -121,7 +174,7 @@ function highlightKeepSpans(text: string, keepSpans: string[]): React.ReactNode 
       nodes.push(<React.Fragment key={`t-${i}`}>{text.slice(cursor, r.start)}</React.Fragment>);
     }
     nodes.push(
-      <mark key={`m-${i}`} className="tb-span-keep-mark" title="金句留存保护 (keepSpan)">
+      <mark key={`m-${i}`} className="tb-span-keep-mark" title="已保留原句">
         {text.slice(r.start, r.end)}
       </mark>,
     );
@@ -146,19 +199,28 @@ function suggestKeepPhrase(spanText: string): string {
   return clauses[0] ?? spanText.slice(0, Math.min(20, spanText.length));
 }
 
+function autoResizeTextarea(el: HTMLTextAreaElement | null): void {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = `${el.scrollHeight}px`;
+}
+
 export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
   docKey,
   title,
-  tick,
   pov,
   timeExpr,
-  privacy,
   rawText,
   spans,
   wordCount,
   syncStatus = "synced",
   selectedSpanId,
-  isWriting = false,
+  canRevert = false,
+  onRevert,
+  sidebarOpen,
+  onToggleSidebar,
+  drawerOpen,
+  onToggleDrawer,
   headerActions,
   externalUpdateBanner,
   onDirtyChange,
@@ -167,40 +229,183 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
   onToggleHumanLock,
   onAddKeepSpan,
   onRemoveKeepSpan,
-  onPolishSpan,
-  onContinueWriting,
+  onFocusInChat,
   renderAfterSpan,
   footerSlot,
 }) => {
-  const [viewMode, setViewMode] = useState<"paragraphs" | "source">("paragraphs");
+  const [viewMode, setViewMode] = useState<"paper" | "source">("paper");
   const [draftRaw, setDraftRaw] = useState(rawText);
-  const [polishSpanId, setPolishSpanId] = useState<string | null>(null);
-  const [polishPrompt, setPolishPrompt] = useState("");
+
+  const [editingSpanId, setEditingSpanId] = useState<string | null>(null);
+  const [editingText, setEditingText] = useState("");
+  const [insertAfterSpanId, setInsertAfterSpanId] = useState<string | null>(null);
+  const [insertDraft, setInsertDraft] = useState("");
+
   const [keepSpanId, setKeepSpanId] = useState<string | null>(null);
   const [keepPhrase, setKeepPhrase] = useState("");
-  const [continuePrompt, setContinuePrompt] = useState("");
+
   const prevRawRef = useRef(rawText);
   const prevDocKeyRef = useRef(docKey);
-  const continueInputRef = useRef<HTMLInputElement | null>(null);
+  const latestRawRef = useRef(rawText);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingFocusIndexRef = useRef<number | null>(null);
+  const inlineEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const insertEditorRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const clearAutoSaveTimer = useCallback(() => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     const docChanged = prevDocKeyRef.current !== docKey;
     const wasClean = draftRaw === prevRawRef.current;
-    if (docChanged || wasClean) {
+    if (docChanged) {
+      clearAutoSaveTimer();
+      setEditingSpanId(null);
+      setEditingText("");
+      setInsertAfterSpanId(null);
+      setInsertDraft("");
+      setKeepSpanId(null);
       setDraftRaw(rawText);
+      latestRawRef.current = rawText;
+    } else if (wasClean) {
+      setDraftRaw(rawText);
+      latestRawRef.current = rawText;
     }
     prevRawRef.current = rawText;
     prevDocKeyRef.current = docKey;
-  }, [rawText, docKey, draftRaw]);
+  }, [rawText, docKey, draftRaw, clearAutoSaveTimer]);
 
+  useEffect(() => {
+    if (pendingFocusIndexRef.current === null) return;
+    const targetIdx = pendingFocusIndexRef.current;
+    const target = spans[targetIdx];
+    if (target && !target.lockedByHuman) {
+      pendingFocusIndexRef.current = null;
+      setEditingSpanId(target.spanId);
+      setEditingText(target.text);
+      onSelectSpan?.(target.spanId);
+    }
+  }, [spans, onSelectSpan]);
+
+  useEffect(() => {
+    if (editingSpanId && inlineEditorRef.current) {
+      autoResizeTextarea(inlineEditorRef.current);
+      inlineEditorRef.current.focus();
+    }
+  }, [editingSpanId]);
+
+  useEffect(() => {
+    if (insertAfterSpanId && insertEditorRef.current) {
+      autoResizeTextarea(insertEditorRef.current);
+      insertEditorRef.current.focus();
+    }
+  }, [insertAfterSpanId]);
+
+  useEffect(() => () => clearAutoSaveTimer(), [clearAutoSaveTimer]);
+
+  const activeEditingSpan = editingSpanId
+    ? spans.find((s) => s.spanId === editingSpanId) ?? null
+    : null;
+  const isInlineDirty =
+    Boolean(activeEditingSpan && editingText !== activeEditingSpan.text) ||
+    Boolean(insertAfterSpanId && insertDraft.trim().length > 0);
   const isSourceDirty = draftRaw !== rawText;
+  const isAnyDirty = isSourceDirty || isInlineDirty;
 
   useEffect(() => {
-    onDirtyChange?.(isSourceDirty);
-  }, [isSourceDirty, onDirtyChange]);
+    onDirtyChange?.(isAnyDirty);
+  }, [isAnyDirty, onDirtyChange]);
 
+  const commitRawText = useCallback(
+    async (nextRaw: string) => {
+      if (!onSaveRawText || nextRaw === latestRawRef.current) {
+        return;
+      }
+      latestRawRef.current = nextRaw;
+      setDraftRaw(nextRaw);
+      await onSaveRawText(nextRaw);
+    },
+    [onSaveRawText],
+  );
+
+  const flushInlineEdit = useCallback(
+    async (span: ManuscriptSpanItem, textValue: string) => {
+      clearAutoSaveTimer();
+      if (textValue === span.text) {
+        return;
+      }
+      const nextRaw = spliceSpanInRawText(latestRawRef.current, span, textValue);
+      await commitRawText(nextRaw);
+    },
+    [clearAutoSaveTimer, commitRawText],
+  );
+
+  const flushInsertDraft = useCallback(
+    async (afterSpanId: string, textValue: string) => {
+      clearAutoSaveTimer();
+      const trimmed = textValue.trim();
+      if (!trimmed) {
+        return;
+      }
+      let nextRaw: string;
+      if (afterSpanId === "__end__") {
+        nextRaw = appendParagraphToRawText(latestRawRef.current, trimmed);
+      } else {
+        const anchorSpan = spans.find((s) => s.spanId === afterSpanId);
+        if (anchorSpan) {
+          nextRaw = spliceSpanInRawText(
+            latestRawRef.current,
+            anchorSpan,
+            `${anchorSpan.text}\n\n${trimmed}`,
+          );
+        } else {
+          nextRaw = appendParagraphToRawText(latestRawRef.current, trimmed);
+        }
+      }
+      await commitRawText(nextRaw);
+    },
+    [clearAutoSaveTimer, commitRawText, spans],
+  );
+
+  const scheduleInlineAutoSave = useCallback(
+    (span: ManuscriptSpanItem, nextValue: string) => {
+      clearAutoSaveTimer();
+      autoSaveTimerRef.current = setTimeout(() => {
+        autoSaveTimerRef.current = null;
+        void flushInlineEdit(span, nextValue);
+      }, 900);
+    },
+    [clearAutoSaveTimer, flushInlineEdit],
+  );
+
+  const beginEditSpan = (span: ManuscriptSpanItem) => {
+    if (span.lockedByHuman || !onSaveRawText) {
+      onSelectSpan?.(span.spanId);
+      return;
+    }
+    if (editingSpanId === span.spanId) {
+      return;
+    }
+    if (activeEditingSpan && editingText !== activeEditingSpan.text) {
+      void flushInlineEdit(activeEditingSpan, editingText);
+    }
+    if (insertAfterSpanId && insertDraft.trim().length > 0) {
+      void flushInsertDraft(insertAfterSpanId, insertDraft);
+    }
+    setInsertAfterSpanId(null);
+    setInsertDraft("");
+    setEditingSpanId(span.spanId);
+    setEditingText(span.text);
+    onSelectSpan?.(span.spanId);
+  };
+
+  // Global Cmd/Ctrl+K jumps to Right AI Chat with selected paragraph attached
   useEffect(() => {
-    if (typeof window === "undefined") {
+    if (typeof window === "undefined" || !onFocusInChat) {
       return;
     }
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -208,42 +413,17 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
         return;
       }
       e.preventDefault();
-      if (viewMode === "source") {
-        setViewMode("paragraphs");
-      }
-      const selected = selectedSpanId
-        ? spans.find((s) => s.spanId === selectedSpanId)
-        : undefined;
-      if (selected && !selected.lockedByHuman && !selected.isPrivate && onPolishSpan && !isWriting) {
-        setKeepSpanId(null);
-        setPolishSpanId((prev) => {
-          if (prev === selected.spanId) return null;
-          setPolishPrompt(POLISH_PRESETS[0]);
-          return selected.spanId;
-        });
-      } else {
-        continueInputRef.current?.focus();
-      }
+      onFocusInChat(selectedSpanId ?? undefined);
     };
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [viewMode, selectedSpanId, spans, onPolishSpan, isWriting]);
-  const dialogueRatio = useMemo(() => computeDialogueRatio(spans), [spans]);
-
-  const effectiveSync =
-    syncStatus === "saving"
-      ? { tone: "accent" as const, label: "保存中…", pulse: true }
-      : isSourceDirty || syncStatus === "dirty"
-        ? { tone: "warning" as const, label: "源码未保存", pulse: false }
-        : syncStatus === "external_synced"
-          ? { tone: "success" as const, label: "已同步外部编辑", pulse: false }
-          : { tone: "success" as const, label: "本地已同步", pulse: false };
+  }, [selectedSpanId, onFocusInChat]);
 
   const handleSaveSource = async () => {
     if (!onSaveRawText || !isSourceDirty) {
       return;
     }
-    await onSaveRawText(draftRaw);
+    await commitRawText(draftRaw);
   };
 
   const handleSourceKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -253,70 +433,154 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
     }
   };
 
-  const lastSpanId = spans.length > 0 ? spans[spans.length - 1].spanId : undefined;
+  const metaSummary = [pov ? `${pov}` : "", timeExpr ?? ""].filter(Boolean).join(" · ");
+  const syncText =
+    syncStatus === "saving"
+      ? "保存中…"
+      : isAnyDirty || syncStatus === "dirty"
+        ? "未保存"
+        : "";
+
+  const renderInsertDraftBox = (afterId: string) => (
+    <div className="tb-span-row" data-editing="true">
+      <div className="tb-span-gutter" />
+      <div style={{ minWidth: 0 }}>
+        <textarea
+          ref={insertEditorRef}
+          className="tb-span-editor"
+          rows={1}
+          value={insertDraft}
+          placeholder="继续写…"
+          onChange={(e) => {
+            setInsertDraft(e.target.value);
+            autoResizeTextarea(e.currentTarget);
+          }}
+          onBlur={() => {
+            const val = insertDraft;
+            setInsertAfterSpanId(null);
+            setInsertDraft("");
+            if (val.trim()) {
+              void flushInsertDraft(afterId, val);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+              e.preventDefault();
+              const val = insertDraft;
+              setInsertAfterSpanId(null);
+              setInsertDraft("");
+              if (val.trim()) {
+                void flushInsertDraft(afterId, val);
+              }
+              return;
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setInsertAfterSpanId(null);
+              setInsertDraft("");
+              return;
+            }
+            if (e.key === "Backspace" && insertDraft === "") {
+              e.preventDefault();
+              setInsertAfterSpanId(null);
+              if (afterId !== "__end__") {
+                const anchor = spans.find((s) => s.spanId === afterId);
+                if (anchor && !anchor.lockedByHuman) {
+                  setEditingSpanId(anchor.spanId);
+                  setEditingText(anchor.text);
+                }
+              }
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              const trimmed = insertDraft.trim();
+              if (!trimmed) {
+                setInsertAfterSpanId(null);
+                setInsertDraft("");
+                return;
+              }
+              const nextIdx =
+                afterId === "__end__"
+                  ? spans.length
+                  : (spans.find((s) => s.spanId === afterId)?.index ?? spans.length - 1) + 1;
+              setInsertDraft("");
+              void flushInsertDraft(afterId, trimmed).then(() => {
+                setInsertAfterSpanId(spans[nextIdx]?.spanId ?? "__end__");
+              });
+            }
+          }}
+        />
+      </div>
+    </div>
+  );
 
   return (
-    <div className="tb-manuscript-wrap">
-      <div className="tb-manuscript-toolbar">
-        <SegmentedControl
-          ariaLabel="稿纸视图模式"
-          value={viewMode}
-          onChange={setViewMode}
-          options={[
-            {
-              value: "paragraphs",
-              label: "段落稿纸模式",
-              icon: <FileText size={13} />,
-            },
-            {
-              value: "source",
-              label: "纯文本源码模式",
-              icon: <Code2 size={13} />,
-            },
-          ]}
-        />
+    <div className="tb-article-shell">
+      {/* Ultra-quiet floating corner bar */}
+      <div className="tb-article-topbar">
+        <div className="tb-manuscript-metrics">
+          {onToggleSidebar ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={sidebarOpen ? "收起目录" : "展开目录"}
+              title={sidebarOpen ? "收起目录" : "展开目录"}
+              icon={<PanelLeft size={15} />}
+              onClick={onToggleSidebar}
+            />
+          ) : null}
+          <span>{wordCount} 字</span>
+          {syncText ? (
+            <span style={{ color: "var(--tb-warning)" }}>· {syncText}</span>
+          ) : null}
+        </div>
 
         <div className="tb-manuscript-metrics">
-          <span>
-            字数 <strong style={{ color: "var(--tb-ink-primary)" }}>{wordCount}</strong>
-          </span>
-          <span>
-            对话占比 <strong style={{ color: "var(--tb-ink-primary)" }}>{dialogueRatio}%</strong>
-          </span>
-          <span>
-            段落 <strong style={{ color: "var(--tb-ink-primary)" }}>{spans.length}</strong>
-          </span>
-          <StatusPill
-            tone={effectiveSync.tone}
-            label={effectiveSync.label}
-            pulse={effectiveSync.pulse}
-          />
+          {canRevert && onRevert ? (
+            <Button variant="ghost" size="sm" icon={<RotateCcw size={13} />} onClick={onRevert}>
+              撤回
+            </Button>
+          ) : null}
           {headerActions}
+          <Button
+            variant="ghost"
+            size="sm"
+            title={viewMode === "paper" ? "Markdown 原文" : "返回正文"}
+            icon={viewMode === "paper" ? <Code2 size={14} /> : <FileText size={14} />}
+            onClick={() => setViewMode((m) => (m === "paper" ? "source" : "paper"))}
+          >
+            {viewMode === "source" ? "正文" : ""}
+          </Button>
+          {onToggleDrawer ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-label={drawerOpen ? "收起 AI 对话" : "展开 AI 对话"}
+              title={drawerOpen ? "收起 AI 对话" : "展开 AI 对话"}
+              icon={<PanelRight size={15} />}
+              onClick={onToggleDrawer}
+            />
+          ) : null}
         </div>
       </div>
 
-      {externalUpdateBanner}
+      {externalUpdateBanner ? (
+        <div className="tb-article-banner">{externalUpdateBanner}</div>
+      ) : null}
 
-      {viewMode === "paragraphs" ? (
-        <section className="tb-manuscript-paper" aria-label="稿纸正文">
+      {viewMode === "paper" ? (
+        <article className="tb-article-paper" aria-label="文章正文">
           <header className="tb-manuscript-head">
             <h1 className="tb-manuscript-title">{title}</h1>
-            <div className="tb-manuscript-meta">
-              {tick !== undefined ? <Badge tone="neutral">第 {tick} 节 / Tick {tick}</Badge> : null}
-              {pov ? <Badge tone="accent">视角：{pov}</Badge> : null}
-              {timeExpr ? <Badge tone="gold">时间：{timeExpr}</Badge> : null}
-              {privacy ? (
-                <Badge tone={privacy === "private_none" ? "danger" : "neutral"}>
-                  隐私策略：{privacy}
-                </Badge>
-              ) : null}
-            </div>
+            {metaSummary ? <div className="tb-manuscript-meta-line">{metaSummary}</div> : null}
           </header>
 
           <div className="tb-span-list">
             {spans.map((span) => {
               const selected = selectedSpanId === span.spanId;
-              const isPolishingThis = polishSpanId === span.spanId;
+              const isEditingThis = editingSpanId === span.spanId;
               const isMarkingKeepThis = keepSpanId === span.spanId;
 
               return (
@@ -324,46 +588,147 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                   <div
                     className="tb-span-row"
                     data-span-id={span.spanId}
-                    data-selected={selected ? "true" : "false"}
+                    data-selected={selected || isMarkingKeepThis ? "true" : "false"}
+                    data-editing={isEditingThis ? "true" : "false"}
                     data-private={span.isPrivate ? "true" : "false"}
-                    onClick={() => onSelectSpan?.(span.spanId)}
+                    onClick={() => {
+                      if (!isEditingThis) {
+                        beginEditSpan(span);
+                      }
+                    }}
                   >
                     <div className="tb-span-gutter">
-                      <span className="tb-span-index">
-                        §{String(span.index + 1).padStart(2, "0")}
-                      </span>
                       {span.isPrivate ? (
-                        <span title="私密折叠段（永不出境给云端模型）" style={{ color: "var(--tb-gold)" }}>
-                          <EyeOff size={13} />
+                        <span title="私密段落" style={{ color: "var(--tb-gold)" }}>
+                          <EyeOff size={12} />
                         </span>
                       ) : null}
                       {span.lockedByHuman ? (
-                        <span title="人类锁定段落（禁止 AI 改写）" style={{ color: "var(--tb-accent)" }}>
-                          <Lock size={13} />
+                        <span title="已锁定" style={{ color: "var(--tb-accent)" }}>
+                          <Lock size={12} />
                         </span>
-                      ) : null}
-                      {span.diagnosticCount && span.diagnosticCount > 0 ? (
-                        <Badge tone="warning" size="sm">
-                          {span.diagnosticCount}
-                        </Badge>
                       ) : null}
                     </div>
 
-                    <div style={{ minWidth: 0 }}>
-                      {span.isPrivate ? (
-                        <div style={{ marginBottom: 4 }}>
-                          <Badge tone="gold" size="sm" icon={<EyeOff size={11} />}>
-                            私密块 · 本地留存不发送模型
-                          </Badge>
-                        </div>
-                      ) : null}
+                    <div style={{ minWidth: 0, position: "relative" }}>
+                      <div
+                        className="tb-span-floating-tools"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {onFocusInChat && !span.isPrivate ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="引用此段到右侧 AI 对话 (⌘K)"
+                            icon={<MessageSquareQuote size={12} />}
+                            onClick={() => onFocusInChat(span.spanId)}
+                          >
+                            引用
+                          </Button>
+                        ) : null}
 
-                      <p className="tb-span-prose">
-                        {highlightKeepSpans(span.text, span.keepSpans)}
-                      </p>
+                        {onAddKeepSpan ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title="标记原样保留句"
+                            icon={<Award size={12} />}
+                            onClick={() => {
+                              if (isMarkingKeepThis) {
+                                setKeepSpanId(null);
+                              } else {
+                                setKeepSpanId(span.spanId);
+                                setKeepPhrase(suggestKeepPhrase(span.text));
+                              }
+                            }}
+                          />
+                        ) : null}
 
-                      <div className="tb-span-footer">
-                        <div className="tb-span-seals">
+                        {onToggleHumanLock ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            title={span.lockedByHuman ? "解除锁定" : "锁定此段"}
+                            icon={span.lockedByHuman ? <Unlock size={12} /> : <LockOpen size={12} />}
+                            onClick={() => {
+                              if (isEditingThis) {
+                                setEditingSpanId(null);
+                              }
+                              onToggleHumanLock(span.spanId, !span.lockedByHuman);
+                            }}
+                          />
+                        ) : null}
+                      </div>
+
+                      {isEditingThis ? (
+                        <textarea
+                          ref={inlineEditorRef}
+                          className="tb-span-editor"
+                          rows={1}
+                          value={editingText}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditingText(val);
+                            autoResizeTextarea(e.currentTarget);
+                            scheduleInlineAutoSave(span, val);
+                          }}
+                          onBlur={() => {
+                            const val = editingText;
+                            setEditingSpanId(null);
+                            void flushInlineEdit(span, val);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return;
+                            if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+                              e.preventDefault();
+                              void flushInlineEdit(span, editingText);
+                              return;
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              const val = editingText;
+                              setEditingSpanId(null);
+                              void flushInlineEdit(span, val);
+                              return;
+                            }
+                            if (e.key === "Backspace" && editingText === "") {
+                              e.preventDefault();
+                              const prevIdx = Math.max(0, span.index - 1);
+                              pendingFocusIndexRef.current = spans.length > 1 ? prevIdx : null;
+                              setEditingSpanId(null);
+                              void flushInlineEdit(span, "");
+                              return;
+                            }
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              const caret = e.currentTarget.selectionStart ?? editingText.length;
+                              const before = editingText.slice(0, caret);
+                              const after = editingText.slice(caret);
+                              if (before.trim().length > 0 && after.trim().length > 0) {
+                                const merged = `${before.trimEnd()}\n\n${after.trimStart()}`;
+                                pendingFocusIndexRef.current = span.index + 1;
+                                setEditingSpanId(null);
+                                void flushInlineEdit(span, merged);
+                              } else {
+                                setEditingSpanId(null);
+                                void flushInlineEdit(span, before.trimEnd() || editingText).then(
+                                  () => {
+                                    setInsertAfterSpanId(span.spanId);
+                                    setInsertDraft("");
+                                  },
+                                );
+                              }
+                            }
+                          }}
+                        />
+                      ) : (
+                        <p className="tb-span-prose">
+                          {highlightKeepSpans(span.text, span.keepSpans)}
+                        </p>
+                      )}
+
+                      {span.keepSpans.length > 0 ? (
+                        <div className="tb-span-seals-hover" onClick={(e) => e.stopPropagation()}>
                           {span.keepSpans.map((phrase) => (
                             <span key={phrase} className="tb-seal-gold">
                               <span className="tb-seal-mark">留</span>
@@ -371,11 +736,8 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                               {onRemoveKeepSpan ? (
                                 <button
                                   type="button"
-                                  aria-label={`移除金句留存 ${phrase}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onRemoveKeepSpan(span.spanId, phrase);
-                                  }}
+                                  aria-label={`移除保留句 ${phrase}`}
+                                  onClick={() => onRemoveKeepSpan(span.spanId, phrase)}
                                   style={{
                                     border: "none",
                                     background: "transparent",
@@ -391,87 +753,27 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                             </span>
                           ))}
                         </div>
-
-                        <div
-                          className="tb-span-actions"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {onToggleHumanLock ? (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              title={span.lockedByHuman ? "解除人类锁" : "锁定此段防止 AI 改写"}
-                              icon={span.lockedByHuman ? <Unlock size={12} /> : <LockOpen size={12} />}
-                              onClick={() => onToggleHumanLock(span.spanId, !span.lockedByHuman)}
-                            >
-                              {span.lockedByHuman ? "已锁" : "锁段"}
-                            </Button>
-                          ) : null}
-
-                          {onAddKeepSpan ? (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              title="标记必留金句 (keepSpan)"
-                              icon={<Award size={12} />}
-                              onClick={() => {
-                                setPolishSpanId(null);
-                                if (isMarkingKeepThis) {
-                                  setKeepSpanId(null);
-                                } else {
-                                  setKeepSpanId(span.spanId);
-                                  setKeepPhrase(suggestKeepPhrase(span.text));
-                                }
-                              }}
-                            >
-                              标金句
-                            </Button>
-                          ) : null}
-
-                          {onPolishSpan ? (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              disabled={span.lockedByHuman || span.isPrivate || isWriting}
-                              title={
-                                span.lockedByHuman
-                                  ? "该段已锁定，解锁后方可润色"
-                                  : span.isPrivate
-                                    ? "私密段落禁止发送润色"
-                                    : "调用执笔代理润色此段"
-                              }
-                              icon={<Wand2 size={12} />}
-                              onClick={() => {
-                                setKeepSpanId(null);
-                                if (isPolishingThis) {
-                                  setPolishSpanId(null);
-                                } else {
-                                  setPolishSpanId(span.spanId);
-                                  setPolishPrompt(POLISH_PRESETS[0]);
-                                }
-                              }}
-                            >
-                              润色此段
-                            </Button>
-                          ) : null}
-                        </div>
-                      </div>
+                      ) : null}
 
                       {isMarkingKeepThis && onAddKeepSpan ? (
                         <div
                           className="tb-inline-composer"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-                            <span className="tb-seal-mark">留</span>
-                            <strong>标注本段「金句护体」片段（确定性硬门禁将强制保留）</strong>
-                          </div>
                           <div style={{ display: "flex", gap: 8 }}>
                             <input
                               className="tb-input"
+                              autoFocus
                               value={keepPhrase}
                               onChange={(e) => setKeepPhrase(e.target.value)}
-                              placeholder="输入或粘贴本段中必须一字不差保留的原句片段..."
+                              placeholder="输入需原样保留的字句…"
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && keepPhrase.trim()) {
+                                  onAddKeepSpan(span.spanId, keepPhrase.trim());
+                                  setKeepSpanId(null);
+                                  setKeepPhrase("");
+                                }
+                              }}
                             />
                             <Button
                               variant="primary"
@@ -483,7 +785,7 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                                 setKeepPhrase("");
                               }}
                             >
-                              印章留存
+                              保留
                             </Button>
                             <Button
                               variant="ghost"
@@ -495,70 +797,39 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                           </div>
                         </div>
                       ) : null}
-
-                      {isPolishingThis && onPolishSpan ? (
-                        <div
-                          className="tb-inline-composer"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <div style={{ fontSize: 12, fontWeight: 600, color: "var(--tb-accent)" }}>
-                            定向润色 §{String(span.index + 1).padStart(2, "0")}
-                          </div>
-                          <div className="tb-quick-chips">
-                            {POLISH_PRESETS.map((preset) => (
-                              <button
-                                key={preset}
-                                type="button"
-                                className="tb-quick-chip"
-                                onClick={() => setPolishPrompt(preset)}
-                              >
-                                {preset}
-                              </button>
-                            ))}
-                          </div>
-                          <div style={{ display: "flex", gap: 8 }}>
-                            <input
-                              className="tb-input"
-                              value={polishPrompt}
-                              onChange={(e) => setPolishPrompt(e.target.value)}
-                              placeholder="输入润色方向，如：强化雨夜声响与留白，避免情绪直白说明..."
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter" && polishPrompt.trim()) {
-                                  onPolishSpan(span.spanId, polishPrompt.trim());
-                                  setPolishSpanId(null);
-                                }
-                              }}
-                            />
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              icon={<Sparkles size={12} />}
-                              loading={isWriting}
-                              disabled={!polishPrompt.trim()}
-                              onClick={() => {
-                                onPolishSpan(span.spanId, polishPrompt.trim());
-                                setPolishSpanId(null);
-                              }}
-                            >
-                              发起润色
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => setPolishSpanId(null)}
-                            >
-                              取消
-                            </Button>
-                          </div>
-                        </div>
-                      ) : null}
                     </div>
                   </div>
 
+                  {insertAfterSpanId === span.spanId ? renderInsertDraftBox(span.spanId) : null}
                   {renderAfterSpan ? renderAfterSpan(span.spanId) : null}
                 </React.Fragment>
               );
             })}
+
+            {insertAfterSpanId === "__end__" ? (
+              renderInsertDraftBox("__end__")
+            ) : onSaveRawText ? (
+              <div
+                className="tb-paper-append-zone"
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  setEditingSpanId(null);
+                  setInsertAfterSpanId("__end__");
+                  setInsertDraft("");
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setEditingSpanId(null);
+                    setInsertAfterSpanId("__end__");
+                    setInsertDraft("");
+                  }
+                }}
+              >
+                {spans.length === 0 ? "开始写作…" : "继续写下一段…"}
+              </div>
+            ) : null}
           </div>
 
           {footerSlot ? (
@@ -574,96 +845,22 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
               {footerSlot}
             </div>
           ) : null}
-
-          {onContinueWriting ? (
-            <div className="tb-continue-capsule">
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    color: "var(--tb-ink-primary)",
-                  }}
-                >
-                  <PenLine size={14} style={{ color: "var(--tb-accent)" }} />
-                  按大局续写
-                </span>
-                <span style={{ fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
-                  基于当前编译大局图、视角认知边界与未收伏笔续写下一段
-                </span>
-              </div>
-
-              <div className="tb-quick-chips">
-                {CONTINUE_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className="tb-quick-chip"
-                    onClick={() => setContinuePrompt(preset)}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-
-              <div style={{ display: "flex", gap: 8 }}>
-                <input
-                  ref={continueInputRef}
-                  className="tb-input"
-                  value={continuePrompt}
-                  onChange={(e) => setContinuePrompt(e.target.value)}
-                  placeholder="输入续写意图（按 ⌘K 快速唤起；例如：沿石阶转入茶寮，借一杯冷茶暗点前章旧约）..."
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && continuePrompt.trim() && !isWriting) {
-                      onContinueWriting(lastSpanId, continuePrompt.trim());
-                      setContinuePrompt("");
-                    }
-                  }}
-                />
-                <Button
-                  variant="primary"
-                  size="md"
-                  icon={<Sparkles size={14} />}
-                  loading={isWriting}
-                  disabled={!continuePrompt.trim()}
-                  onClick={() => {
-                    onContinueWriting(lastSpanId, continuePrompt.trim());
-                    setContinuePrompt("");
-                  }}
-                >
-                  按大局续写
-                </Button>
-              </div>
-            </div>
-          ) : null}
-        </section>
+        </article>
       ) : (
-        <section className="tb-manuscript-paper" aria-label="纯文本源码编辑器">
+        <article className="tb-article-paper" aria-label="Markdown 原文编辑器">
           <div
             style={{
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
               gap: 10,
-              marginBottom: 12,
+              marginBottom: 14,
+              maxWidth: "var(--tb-measure)",
+              marginLeft: "auto",
+              marginRight: "auto",
             }}
           >
-            <div>
-              <strong style={{ fontSize: 14 }}>Markdown + YAML Frontmatter 原始稿件</strong>
-              <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--tb-ink-muted)" }}>
-                唯一真源即本地纯文本；支持直接编辑 frontmatter、段落与 private 标记，按 ⌘S / Ctrl+S 保存。
-              </p>
-            </div>
+            <strong style={{ fontSize: 14 }}>Markdown 原文</strong>
             <div style={{ display: "flex", gap: 8 }}>
               <Button
                 variant="ghost"
@@ -682,19 +879,21 @@ export const ManuscriptSurface: React.FC<ManuscriptSurfaceProps> = ({
                 loading={syncStatus === "saving"}
                 onClick={() => void handleSaveSource()}
               >
-                保存稿件
+                保存
               </Button>
             </div>
           </div>
 
-          <textarea
-            className="tb-source-editor"
-            value={draftRaw}
-            onChange={(e) => setDraftRaw(e.target.value)}
-            onKeyDown={handleSourceKeyDown}
-            spellCheck={false}
-          />
-        </section>
+          <div style={{ maxWidth: "var(--tb-measure)", margin: "0 auto" }}>
+            <textarea
+              className="tb-source-editor"
+              value={draftRaw}
+              onChange={(e) => setDraftRaw(e.target.value)}
+              onKeyDown={handleSourceKeyDown}
+              spellCheck={false}
+            />
+          </div>
+        </article>
       )}
     </div>
   );

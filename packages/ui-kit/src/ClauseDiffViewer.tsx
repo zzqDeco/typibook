@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Check,
   CheckCheck,
-  Compass,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -56,6 +55,11 @@ export interface ClauseDiffViewerProps {
   onReject?: () => void;
 }
 
+function cleanAlignmentNote(note?: string): string {
+  if (!note) return "";
+  return note.replace(/^Aligned with macro guidance:\s*/i, "").trim();
+}
+
 export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
   proposalId,
   title,
@@ -66,7 +70,6 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
   hunks,
   hardGateReport,
   modelLabel,
-  agentLabel,
   busy = false,
   onAccept,
   onAcceptAll,
@@ -87,23 +90,30 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
     );
   };
 
-  const repPercent = (hardGateReport.rep12Ratio * 100).toFixed(1);
-  const repPassed = !hardGateReport.periodicLoop && hardGateReport.rep12Ratio < 0.15;
   const isActionable = status === "pending";
+  const cleanedNote = cleanAlignmentNote(macroAlignmentNote);
+  const hasGateIssues = !hardGateReport.passed || hardGateReport.reasons.length > 0;
 
   return (
     <article className="tb-diff-card" data-proposal-id={proposalId}>
       <div className="tb-diff-head">
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <Sparkles size={15} style={{ color: "var(--tb-accent)" }} />
+          <Sparkles size={14} style={{ color: "var(--tb-accent)" }} />
           <strong style={{ fontSize: 13.5, color: "var(--tb-ink-primary)" }}>{title}</strong>
-          <Badge tone={kind === "outline_adjustment" ? "gold" : "accent"} size="sm">
-            {kind === "outline_adjustment"
-              ? "大纲调整建议"
-              : kind === "fact_conflict"
-                ? "事实冲突提案"
-                : "分句润色提案"}
-          </Badge>
+          {kind === "outline_adjustment" ? (
+            <Badge tone="gold" size="sm">
+              大纲建议
+            </Badge>
+          ) : null}
+          {hardGateReport.passed ? (
+            <Badge tone="success" size="sm" icon={<ShieldCheck size={11} />}>
+              校验通过
+            </Badge>
+          ) : (
+            <Badge tone="danger" size="sm" icon={<ShieldAlert size={11} />}>
+              存在告警
+            </Badge>
+          )}
           {status !== "pending" ? (
             <Badge
               tone={
@@ -118,10 +128,10 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
               {status === "accepted"
                 ? "已采纳"
                 : status === "rejected"
-                  ? "已驳回"
+                  ? "已放弃"
                   : status === "reverted"
                     ? "已撤回"
-                    : "基线冲突"}
+                    : "文档已变更"}
             </Badge>
           ) : null}
         </div>
@@ -131,91 +141,52 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
               {modelLabel}
             </Badge>
           ) : null}
-          {agentLabel ? (
-            <Badge tone="neutral" size="sm">
-              {agentLabel}
-            </Badge>
-          ) : null}
           {hunks.length > 0 ? (
             <Button
               variant="ghost"
               size="sm"
               onClick={() => setViewClean((v) => !v)}
-              title="切换分句对比与定稿净览"
             >
-              {viewClean ? "显示红绿对比" : "定稿净览"}
+              {viewClean ? "查看对比" : "净览定稿"}
             </Button>
           ) : null}
         </div>
       </div>
 
-      {macroAlignmentNote ? (
+      {cleanedNote ? (
         <div className="tb-diff-macro-note">
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontWeight: 600,
-              fontSize: 12,
-              color: "var(--tb-gold)",
-              marginBottom: 2,
-            }}
-          >
-            <Compass size={13} />
-            <span>Macro Alignment · 大局对齐导演说明</span>
-          </div>
-          <div>{macroAlignmentNote}</div>
+          <span style={{ color: "var(--tb-ink-muted)", marginRight: 6 }}>思路：</span>
+          <span>{cleanedNote}</span>
         </div>
       ) : null}
 
-      <div className="tb-diff-gates" aria-label="确定性硬门禁校验">
-        <Badge
-          tone={hardGateReport.passed ? "success" : "danger"}
-          icon={hardGateReport.passed ? <ShieldCheck size={12} /> : <ShieldAlert size={12} />}
-        >
-          {hardGateReport.passed ? "硬门禁全通过" : "硬门禁有告警"}
-        </Badge>
-        <Badge
-          tone={!hardGateReport.thinkLeak ? "success" : "danger"}
-          size="sm"
-          icon={!hardGateReport.thinkLeak ? <Check size={11} /> : <AlertTriangle size={11} />}
-        >
-          无思考泄漏
-        </Badge>
-        <Badge
-          tone={repPassed ? "success" : "warning"}
-          size="sm"
-          icon={repPassed ? <Check size={11} /> : <AlertTriangle size={11} />}
-        >
-          12-gram {repPercent}%
-        </Badge>
-        <Badge
-          tone={hardGateReport.keepSpansPassed ? "gold" : "danger"}
-          size="sm"
-          icon={hardGateReport.keepSpansPassed ? <Check size={11} /> : <AlertTriangle size={11} />}
-        >
-          keepSpans 护体
-        </Badge>
-        {hardGateReport.truncated ? (
-          <Badge tone="danger" size="sm" icon={<AlertTriangle size={11} />}>
-            检测到残句截断
-          </Badge>
-        ) : null}
-      </div>
-
-      {hardGateReport.reasons.length > 0 ? (
-        <div
-          style={{
-            margin: "8px 16px 0",
-            padding: "6px 10px",
-            borderRadius: "var(--tb-radius-sm)",
-            background: "var(--tb-danger-soft)",
-            color: "var(--tb-danger)",
-            fontSize: 12,
-          }}
-        >
-          {hardGateReport.reasons.join("；")}
+      {hasGateIssues ? (
+        <div className="tb-diff-gates">
+          {hardGateReport.thinkLeak ? (
+            <Badge tone="danger" size="sm" icon={<AlertTriangle size={11} />}>
+              包含思考过程
+            </Badge>
+          ) : null}
+          {hardGateReport.periodicLoop || hardGateReport.rep12Ratio >= 0.15 ? (
+            <Badge tone="warning" size="sm" icon={<AlertTriangle size={11} />}>
+              检测到重复语句
+            </Badge>
+          ) : null}
+          {!hardGateReport.keepSpansPassed ? (
+            <Badge tone="danger" size="sm" icon={<AlertTriangle size={11} />}>
+              丢失保留句
+            </Badge>
+          ) : null}
+          {hardGateReport.truncated ? (
+            <Badge tone="danger" size="sm" icon={<AlertTriangle size={11} />}>
+              语句可能残缺
+            </Badge>
+          ) : null}
+          {hardGateReport.reasons.length > 0 ? (
+            <span style={{ fontSize: 12, color: "var(--tb-danger)" }}>
+              {hardGateReport.reasons.join("；")}
+            </span>
+          ) : null}
         </div>
       ) : null}
 
@@ -239,7 +210,7 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
 
       {hunks.length > 0 ? (
         <div className="tb-diff-hunks">
-          {hunks.map((hunk, idx) => {
+          {hunks.map((hunk) => {
             const checked = selectedIds.includes(hunk.hunkId);
             return (
               <div key={hunk.hunkId} className="tb-diff-hunk">
@@ -249,11 +220,11 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
                       display: "inline-flex",
                       alignItems: "center",
                       gap: 7,
-                      cursor: isActionable ? "pointer" : "default",
+                      cursor: isActionable && hunks.length > 1 ? "pointer" : "default",
                       color: "var(--tb-ink-secondary)",
                     }}
                   >
-                    {isActionable ? (
+                    {isActionable && hunks.length > 1 ? (
                       <input
                         type="checkbox"
                         checked={checked}
@@ -261,16 +232,13 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
                         style={{ accentColor: "var(--tb-accent)" }}
                       />
                     ) : null}
-                    <span style={{ fontFamily: "var(--tb-font-mono)", fontSize: 11.5 }}>
-                      #{idx + 1} · {hunk.spanId}
-                    </span>
                     <Badge tone={hunk.mode === "insert_after" ? "success" : "neutral"} size="sm">
-                      {hunk.mode === "insert_after" ? "段后续写" : "段落润色"}
+                      {hunk.mode === "insert_after" ? "段后续写" : "段落改写"}
                     </Badge>
                   </label>
                   {!hunk.keepSpansVerified ? (
                     <Badge tone="danger" size="sm">
-                      丢失金句：{hunk.missingKeepSpans.join("、")}
+                      缺少保留句：{hunk.missingKeepSpans.join("、")}
                     </Badge>
                   ) : null}
                 </div>
@@ -311,9 +279,7 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
       {isActionable && (onAccept || onAcceptAll || onReject) ? (
         <div className="tb-diff-footer">
           <span style={{ fontSize: 12, color: "var(--tb-ink-muted)" }}>
-            {hunks.length > 0
-              ? `已勾选 ${selectedIds.length} / ${hunks.length} 处修改块`
-              : "确认后将写入工作区文档并保留单步撤回快照"}
+            {hunks.length > 1 ? `已选 ${selectedIds.length} / ${hunks.length} 处` : ""}
           </span>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {onReject ? (
@@ -324,7 +290,7 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
                 disabled={busy}
                 onClick={onReject}
               >
-                驳回 (Reject)
+                放弃
               </Button>
             ) : null}
             {onAccept && hunks.length > 1 ? (
@@ -352,7 +318,7 @@ export const ClauseDiffViewer: React.FC<ClauseDiffViewerProps> = ({
                   }
                 }}
               >
-                全部采纳 (Accept All)
+                采纳
               </Button>
             ) : null}
           </div>

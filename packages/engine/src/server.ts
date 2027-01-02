@@ -20,7 +20,7 @@ import type {
   UpsertCanonEntityRequest,
   WorkspaceWatchEvent,
 } from "@typibook/contracts";
-import type { TypibookEngine } from "./engine";
+import { discoverExampleWorkspaceHints, type TypibookEngine } from "./engine";
 
 function readEngineVersion(): string {
   try {
@@ -146,8 +146,12 @@ export class TypibookHttpServer {
     try {
       // Health
       if (method === "GET" && pathname === "/api/v1/health") {
-        const harness = await this.engine.getHarnessStatus();
-        return this.json({ ok: true, version: ENGINE_VERSION, harness });
+        const repoRoot = path.resolve(import.meta.dir, "../../..");
+        const [harness, examples] = await Promise.all([
+          this.engine.getHarnessStatus(),
+          discoverExampleWorkspaceHints(repoRoot),
+        ]);
+        return this.json({ ok: true, version: ENGINE_VERSION, harness, examples });
       }
 
       // List / Init / Mount workspaces
@@ -174,6 +178,10 @@ export class TypibookHttpServer {
 
         if (method === "GET" && (sub === "" || sub === "/")) {
           return this.json(await this.engine.getWorkspaceDetail(wsId));
+        }
+
+        if (method === "DELETE" && (sub === "" || sub === "/")) {
+          return this.json(await this.engine.closeWorkspace(wsId));
         }
 
         if (method === "GET" && sub === "/export") {

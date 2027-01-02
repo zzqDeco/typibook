@@ -49,23 +49,23 @@ const SANDBOX_META: Record<
   TraceSnapshotView["sandboxMode"],
   { label: string; tone: "success" | "gold" | "neutral" }
 > = {
-  os_enforced: { label: "OS沙箱+协议双锁", tone: "success" },
-  protocol_enforced: { label: "协议中介单锁", tone: "gold" },
-  mock: { label: "离线 Mock 沙箱", tone: "neutral" },
+  os_enforced: { label: "沙箱已启用", tone: "success" },
+  protocol_enforced: { label: "协议隔离", tone: "gold" },
+  mock: { label: "离线演示", tone: "neutral" },
 };
 
 function classifyZoomScale(tool: string): { label: string; tone: "accent" | "gold" | "success" | "neutral" } {
   const lower = tool.toLowerCase();
   if (lower.includes("macro") || lower.includes("workspace")) {
-    return { label: "10km 宏观", tone: "accent" };
+    return { label: "宏观", tone: "accent" };
   }
   if (lower.includes("arc") || lower.includes("symbol")) {
-    return { label: "1km 轨迹", tone: "gold" };
+    return { label: "轨迹", tone: "gold" };
   }
   if (lower.includes("span") || lower.includes("passage") || lower.includes("read")) {
-    return { label: "10m 细读", tone: "success" };
+    return { label: "段落", tone: "success" };
   }
-  return { label: "协议提交", tone: "neutral" };
+  return { label: "提交", tone: "neutral" };
 }
 
 function formatTime(ts: number): string {
@@ -150,33 +150,26 @@ const JsonTreeNode: React.FC<JsonNodeProps> = ({ label, value, depth = 0 }) => {
 
 export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
   const [openZoom, setOpenZoom] = useState(true);
-  const [openBrief, setOpenBrief] = useState(true);
+  const [openBrief, setOpenBrief] = useState(false);
   const [openWire, setOpenWire] = useState(true);
   const [expandedFrameIdx, setExpandedFrameIdx] = useState<number | null>(null);
 
   if (!trace) {
-    return (
-      <EmptyState
-        icon={<Terminal size={18} />}
-        title="尚未选择追踪快照"
-        description="发起一次润色、续写、结算体检或净室盲读后，即可在此透视完整的编译上下文与 ACP JSON-RPC 帧。"
-      />
-    );
+    return <EmptyState icon={<Terminal size={18} />} title="选择一条日志查看详情" />;
   }
 
   const sandboxMeta = SANDBOX_META[trace.sandboxMode] ?? SANDBOX_META.protocol_enforced;
   const tokenEntries = Object.entries(trace.tokenUsage ?? {});
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-      {/* Header Summary */}
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div
         className="tb-card"
         style={{
-          padding: "14px 16px",
+          padding: "12px 14px",
           display: "flex",
           flexDirection: "column",
-          gap: 10,
+          gap: 8,
         }}
       >
         <div
@@ -188,15 +181,15 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
             gap: 8,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <Badge tone={sandboxMeta.tone} icon={<ShieldCheck size={12} />}>
               {sandboxMeta.label}
             </Badge>
             <Badge tone="accent">{trace.taskKind}</Badge>
-            <Badge tone="neutral">代理：{trace.agentId}</Badge>
-            {trace.modelId ? <Badge tone="neutral">模型：{trace.modelId}</Badge> : null}
+            <Badge tone="neutral">{trace.agentId}</Badge>
+            {trace.modelId ? <Badge tone="neutral">{trace.modelId}</Badge> : null}
           </div>
-          <span style={{ fontFamily: "var(--tb-font-mono)", fontSize: 11.5, color: "var(--tb-ink-muted)" }}>
+          <span style={{ fontFamily: "var(--tb-font-mono)", fontSize: 11, color: "var(--tb-ink-muted)" }}>
             {trace.traceId}
           </span>
         </div>
@@ -212,7 +205,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
             color: "var(--tb-ink-muted)",
           }}
         >
-          <span>编译时间：{trace.compiledAt}</span>
+          <span>{trace.compiledAt}</span>
           {tokenEntries.length > 0 ? (
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {tokenEntries.map(([k, v]) => (
@@ -225,61 +218,41 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         </div>
       </div>
 
-      {/* Blocked Native Tools Alert */}
-      <div
-        style={{
-          padding: "10px 14px",
-          borderRadius: "var(--tb-radius-md)",
-          border:
-            trace.blockedNativeTools.length > 0
-              ? "1px solid var(--tb-danger)"
-              : "1px solid var(--tb-border)",
-          background:
-            trace.blockedNativeTools.length > 0
-              ? "var(--tb-danger-soft)"
-              : "var(--tb-success-soft)",
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-        }}
-      >
+      {trace.blockedNativeTools.length > 0 ? (
         <div
           style={{
+            padding: "10px 14px",
+            borderRadius: "var(--tb-radius-md)",
+            border: "1px solid var(--tb-danger)",
+            background: "var(--tb-danger-soft)",
             display: "flex",
-            alignItems: "center",
+            flexDirection: "column",
             gap: 6,
-            fontSize: 12.5,
-            fontWeight: 600,
-            color:
-              trace.blockedNativeTools.length > 0 ? "var(--tb-danger)" : "var(--tb-success)",
           }}
         >
-          {trace.blockedNativeTools.length > 0 ? (
-            <>
-              <ShieldAlert size={14} />
-              <span>
-                已拦截 {trace.blockedNativeTools.length} 次原生越权工具调用（fs / shell 防护生效）
-              </span>
-            </>
-          ) : (
-            <>
-              <ShieldCheck size={14} />
-              <span>原生工具越权告警：0 次（代理全程严格通过受控中介 MCP 工具读取投影视图）</span>
-            </>
-          )}
-        </div>
-        {trace.blockedNativeTools.length > 0 ? (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: "var(--tb-danger)",
+            }}
+          >
+            <ShieldAlert size={14} />
+            <span>已拦截 {trace.blockedNativeTools.length} 次越权调用</span>
+          </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             {trace.blockedNativeTools.map((tool, idx) => (
               <Badge key={`${tool}-${idx}`} tone="danger" size="sm">
-                BLOCKED: {tool}
+                {tool}
               </Badge>
             ))}
           </div>
-        ) : null}
-      </div>
+        </div>
+      ) : null}
 
-      {/* Zoom Pulls Log */}
       <div className="tb-trace-section">
         <button
           type="button"
@@ -288,7 +261,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Layers size={14} style={{ color: "var(--tb-accent)" }} />
-            <span>Zoom Pulls 渐进式按需拉取日志（10km / 1km / 10m）</span>
+            <span>按需上下文读取</span>
             <Badge tone="neutral" size="sm">
               {trace.zoomPullLogs.length}
             </Badge>
@@ -300,7 +273,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
           <div className="tb-trace-content">
             {trace.zoomPullLogs.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--tb-ink-muted)" }}>
-                本轮未额外触发按需 Zoom Pull（直接使用初始编译简报完成任务）。
+                无额外读取记录。
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -339,7 +312,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
                           wordBreak: "break-all",
                         }}
                       >
-                        args: {JSON.stringify(item.args)}
+                        {JSON.stringify(item.args)}
                       </div>
                       <div style={{ fontSize: 12, color: "var(--tb-ink-secondary)" }}>
                         {item.resultPreview}
@@ -353,7 +326,6 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         ) : null}
       </div>
 
-      {/* Compiled Context Snapshot JSON Tree */}
       <div className="tb-trace-section">
         <button
           type="button"
@@ -362,7 +334,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Terminal size={14} style={{ color: "var(--tb-gold)" }} />
-            <span>Compiled Context Snapshot · 编译上下文快照（JSON 树）</span>
+            <span>编译上下文快照</span>
           </span>
           {openBrief ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
         </button>
@@ -377,7 +349,6 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         ) : null}
       </div>
 
-      {/* ACP Wire Frames Timeline */}
       <div className="tb-trace-section">
         <button
           type="button"
@@ -386,7 +357,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Activity size={14} style={{ color: "var(--tb-success)" }} />
-            <span>ACP JSON-RPC Wire Frames 时间线</span>
+            <span>ACP 通信记录</span>
             <Badge tone="neutral" size="sm">
               {trace.acpFrames.length}
             </Badge>
@@ -398,7 +369,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
           <div className="tb-trace-content">
             {trace.acpFrames.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--tb-ink-muted)" }}>
-                无记录的 ACP Wire Frames。
+                无通信帧记录。
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -423,7 +394,7 @@ export const TraceInspector: React.FC<TraceInspectorProps> = ({ trace }) => {
                             size="sm"
                             icon={isOut ? <ArrowUpRight size={11} /> : <ArrowDownLeft size={11} />}
                           >
-                            {isOut ? "OUT" : "IN"}
+                            {isOut ? "发" : "收"}
                           </Badge>
                           {frame.method ? (
                             <code style={{ fontFamily: "var(--tb-font-mono)", fontSize: 12 }}>

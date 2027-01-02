@@ -75,6 +75,7 @@ export interface TypibookClient {
   listWorkspaces(): Promise<WorkspaceSummary[]>;
   initWorkspace(req: CreateWorkspaceRequest): Promise<WorkspaceDetailResponse>;
   mountWorkspace(req: MountWorkspaceRequest): Promise<WorkspaceDetailResponse>;
+  closeWorkspace(wsId: string): Promise<{ ok: boolean }>;
   getWorkspace(wsId: string): Promise<WorkspaceDetailResponse>;
   exportWorkspace(
     wsId: string,
@@ -317,6 +318,13 @@ export function createTypibookClient(
       return requestJson<WorkspaceDetailResponse>("POST", "/api/v1/workspaces/mount", {
         body: req,
       });
+    },
+
+    async closeWorkspace(wsId: string): Promise<{ ok: boolean }> {
+      return requestJson<{ ok: boolean }>(
+        "DELETE",
+        `/api/v1/workspaces/${encodeSegment(wsId)}`,
+      );
     },
 
     async getWorkspace(wsId: string): Promise<WorkspaceDetailResponse> {

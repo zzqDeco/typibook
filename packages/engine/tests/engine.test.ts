@@ -591,5 +591,15 @@ describe("TypibookEngine + TypibookHttpServer + ClientSDK integration", () => {
     expect(
       proposalsAfterCanonOps.some((p) => p.id === pendingPropId && p.status === "pending"),
     ).toBe(true);
+
+    // 5. Health exposes example hints & closeWorkspace cleanly unmounts a workspace
+    const health = await client.getHealth();
+    expect(Array.isArray(health.examples)).toBe(true);
+    expect((health.examples ?? []).length).toBeGreaterThanOrEqual(2);
+
+    const closed = await client.closeWorkspace(wsId);
+    expect(closed.ok).toBe(true);
+    const remaining = await client.listWorkspaces();
+    expect(remaining.some((w) => w.id === wsId)).toBe(false);
   });
 });

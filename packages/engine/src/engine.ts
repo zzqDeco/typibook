@@ -18,6 +18,7 @@ import type {
   CreateWorkspaceRequest,
   DerivedIndexPort,
   Diagnostic,
+  ExampleWorkspaceHint,
   ExportWorkspaceResponse,
   HarnessStatus,
   IgnoreDiagnosticRequest,
@@ -2169,6 +2170,20 @@ export class TypibookEngine {
     };
   }
 
+  async closeWorkspace(workspaceId: string): Promise<{ ok: boolean }> {
+    const slot = this.getSlot(workspaceId);
+    await this.persistSlotState(slot);
+    slot.disposed = true;
+    slot.watcher?.close();
+    slot.listeners.clear();
+    await slot.syncChain.catch(() => {
+      // Ignore in-flight sync errors while closing
+    });
+    await slot.index.close();
+    this.workspaces.delete(workspaceId);
+    return { ok: true };
+  }
+
   async dispose(): Promise<void> {
     for (const slot of this.workspaces.values()) {
       slot.disposed = true;
@@ -2196,4 +2211,26 @@ export function discoverExampleWorkspaces(repoRoot: string): string[] {
     .filter((d) => d.isDirectory() && fs.existsSync(path.join(examplesDir, d.name, "typibook.yaml")))
     .map((d) => path.join(examplesDir, d.name))
     .sort();
+}
+
+export async function discoverExampleWorkspaceHints(
+  repoRoot: string,
+): Promise<ExampleWorkspaceHint[]> {
+  const dirs = discoverExampleWorkspaces(repoRoot);
+  const hints: ExampleWorkspaceHint[] = [];
+  for (const dir of dirs) {
+    try {
+      const storage = new LocalFsStorageAdapter(dir);
+      const cfg = await storage.readConfig();
+      hints.push({
+        id: cfg.id,
+        name: cfg.name,
+        genre: cfg.genre,
+        rootPath: dir,
+      });
+    } catch {
+      // Skip unreadable example folder
+    }
+  }
+  return hints;
 }
